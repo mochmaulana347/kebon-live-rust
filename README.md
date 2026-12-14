@@ -1,4 +1,4 @@
-# TikTok Studio Lite (Rust) v1.5.1 — versi simple
+# TikTok Studio Lite (Rust) v1.5.2 — versi simple
 
 Balik ke fondasi v0.6/v1.0 yang terbukti lancar live. Tanpa scene berlapis,
 tanpa preview, tanpa browser offscreen, tanpa mixer — itu sumber errornya.
