@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Kebon Live Rust — GUI simple + reverse prototipe.
+//! TikTok Studio Lite (versi Rust) — alat live ringan, BUKAN aplikasi resmi TikTok.
+//! GUI mirip TikTok LIVE Studio: preview scene, panel source, chat, kontrol live.
 //! Default (double-click) = GUI: Login QR, Cek Akun, Buat Room, Go Live, log.
 //! CLI tetap: qr | whoami | create | live | streamkey
 //!
@@ -125,7 +126,7 @@ fn list_accounts() -> Vec<String> {
 }
 fn save_config(cfg: &HashMap<String,String>) {
     let mut keys: Vec<_> = cfg.keys().collect(); keys.sort();
-    let mut text = String::from("# Kebon Live Rust config\n");
+    let mut text = String::from("# TikTok Studio Lite (Rust) config\n");
     for k in keys { text.push_str(&format!("{k}={}\n", cfg[k])); }
     let _ = std::fs::write(exe_dir().join("kebon-live.txt"), text);
 }
@@ -166,7 +167,7 @@ fn load_cookies() -> Vec<(String, String)> {
 fn save_cookies(cookies: &[(String, String)]) {
     // Jangan pernah menimpa sesi bagus dengan kosong.
     if cookies.is_empty() { return; }
-    let mut text = String::from("# Kebon Live Rust session - JANGAN DIBAGIKAN\n");
+    let mut text = String::from("# TikTok Studio Lite (Rust) session - JANGAN DIBAGIKAN\n");
     for (n, v) in cookies { text.push_str(&format!("{n}={v}\n")); }
     let _ = std::fs::write(jar_path(), text);
 }
@@ -663,8 +664,18 @@ fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String
     log("Semua cara push gagal. Room ditutup. Perbaiki penyebab di log di atas lalu Go Live lagi.".into());
 }
 
-// ---------- GUI ----------
-enum Msg { Log(String), Qr(egui::ColorImage), Busy(bool), Stats(String) }
+// ---------- GUI: TikTok Studio Lite (versi Rust) ----------
+// Layout meniru TikTok LIVE Studio: header kontrol live, panel source kiri,
+// preview scene tengah, pengaturan + chat kanan, log bawah. Warna solid
+// khas TikTok (#161823, pink #FE2C55, cyan #25F4EE), tanpa glow/gradient.
+enum Msg { Log(String), Qr(egui::ColorImage), Busy(bool), Stats(String), Preview(egui::ColorImage) }
+
+const BG: egui::Color32 = egui::Color32::from_rgb(22, 24, 35);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(30, 32, 45);
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(38, 41, 56);
+const PINK: egui::Color32 = egui::Color32::from_rgb(254, 44, 85);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(37, 244, 238);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(170, 175, 190);
 
 struct App {
     rx: Receiver<Msg>, tx: Sender<Msg>, log: Vec<String>, qr_tex: Option<egui::TextureHandle>,
@@ -672,12 +683,14 @@ struct App {
     audio_devices: Vec<String>, accounts: Vec<String>, new_account: String,
     live_pid: Arc<Mutex<Option<u32>>>, stop_flag: Arc<AtomicBool>,
     live_since: Option<std::time::Instant>, stats: String,
+    preview_tex: Option<egui::TextureHandle>, preview_on: bool,
+    preview_busy: Arc<AtomicBool>, last_preview: std::time::Instant,
 }
 impl App {
     fn new() -> Self {
         let (tx, rx) = channel();
         let mut cfg = load_config();
-        for (k,v) in [("title","Kebon Duren Live"),("capture","desktop"),("width","720"),("height","1280"),
+        for (k,v) in [("title","Live seru hari ini"),("capture","desktop"),("width","720"),("height","1280"),
             ("fps","30"),("bitrate","2500k"),("encoder","h264_qsv"),("audio_mode","silent"),
             ("url","http://127.0.0.1:8770"),("account","akun-utama")] {
             cfg.entry(k.into()).or_insert_with(|| v.into());
@@ -685,11 +698,13 @@ impl App {
         let accounts = list_accounts();
         let acc = cfg["account"].clone();
         set_session_file(&format!("accounts/{acc}.txt"));
-        Self { rx, tx, log: vec!["Kebon Live — alat live utuh tanpa Studio.".into(),
-            "Pilih akun, atur capture, klik GO LIVE.".into()], qr_tex: None, cfg, busy: false,
+        Self { rx, tx, log: vec!["TikTok Studio Lite (versi Rust) — bukan aplikasi resmi TikTok.".into(),
+            "Login QR, pilih source, atur kualitas, klik GO LIVE.".into()], qr_tex: None, cfg, busy: false,
             windows: Vec::new(), monitors: Vec::new(), audio_devices: Vec::new(),
             accounts, new_account: String::new(), live_pid: Arc::new(Mutex::new(None)),
-            stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new() }
+            stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new(),
+            preview_tex: None, preview_on: true, preview_busy: Arc::new(AtomicBool::new(false)),
+            last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10) }
     }
     fn logger(tx: Sender<Msg>) -> impl Fn(String) { move |s| { let _ = tx.send(Msg::Log(s)); } }
     fn save_cfg(&self) { save_config(&self.cfg); }
@@ -730,7 +745,6 @@ impl App {
     fn do_live(&mut self) {
         self.save_cfg(); self.busy = true; self.stop_flag.store(false, Ordering::SeqCst);
         self.live_since = Some(std::time::Instant::now());
-        // browser source: buka URL di browser default, capture window-nya
         if self.cfg.get("capture").map(|s|s.as_str())==Some("url") {
             let url = get(&self.cfg,"url","http://127.0.0.1:8770");
             self.log.push(format!("Membuka browser source {url} ..."));
@@ -740,7 +754,7 @@ impl App {
             self.cfg.insert("capture".into(),"window".into());
         }
         let tx=self.tx.clone(); let cfg=self.cfg.clone();
-        let title=get(&cfg,"title","Kebon Duren Live");
+        let title=get(&cfg,"title","Live seru hari ini");
         let live_pid=self.live_pid.clone(); let stop_flag=self.stop_flag.clone();
         std::thread::spawn(move || {
             let log=Self::logger(tx.clone());
@@ -756,7 +770,6 @@ impl App {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     if stop2.load(Ordering::SeqCst){break;}
                     ping_anchor(&r2,&s2,"2",&log2);
-                    // statistik penonton
                     let resp=curl_req(&format!("https://webcast.tiktokv.com/webcast/room/info/?room_id={r2}"),None);
                     let users=json_str(&resp,"user_count").unwrap_or_else(||"-".into());
                     let likes=json_str(&resp,"like_count").unwrap_or_else(||"-".into());
@@ -792,15 +805,56 @@ impl App {
         }
         self.log.push(format!("Display: {} · Window: {} · Audio: {}",self.monitors.len(),self.windows.len(),self.audio_devices.len()));
     }
+    // Preview scene: satu frame gdigrab via ffmpeg rawvideo (tanpa crate gambar).
+    // Hanya saat tidak live supaya tidak makan CPU laptop kentang.
+    fn maybe_preview(&mut self) {
+        if !self.preview_on || self.busy || self.preview_busy.load(Ordering::SeqCst) { return; }
+        if self.last_preview.elapsed() < std::time::Duration::from_millis(1500) { return; }
+        self.last_preview = std::time::Instant::now();
+        self.preview_busy.store(true, Ordering::SeqCst);
+        let cfg = self.cfg.clone(); let tx = self.tx.clone(); let busy = self.preview_busy.clone();
+        std::thread::spawn(move || {
+            let (pw, ph) = (360usize, 640usize);
+            let mut a: Vec<String> = vec!["-hide_banner".into(),"-loglevel".into(),"error".into(),
+                "-f".into(),"gdigrab".into(),"-framerate".into(),"1".into(),"-draw_mouse".into(),"0".into()];
+            let capture = get(&cfg,"capture","desktop"); let window = get(&cfg,"window","");
+            if capture=="monitor" {
+                let m=get(&cfg,"monitor","0,0,1920,1080"); let p:Vec<&str>=m.split(',').collect();
+                if p.len()==4 { a.extend(["-offset_x".into(),p[0].into(),"-offset_y".into(),p[1].into(),
+                    "-video_size".into(),format!("{}x{}",p[2],p[3])]); }
+                a.extend(["-i".into(),"desktop".into()]);
+            } else if (capture=="window"||capture=="url") && !window.is_empty() {
+                a.extend(["-i".into(),format!("title={window}")]);
+            } else { a.extend(["-i".into(),"desktop".into()]); }
+            a.extend(["-frames:v".into(),"1".into(),
+                "-vf".into(),format!("scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2,format=rgb24"),
+                "-f".into(),"rawvideo".into(),"-".into()]);
+            let mut cmd = Command::new(find_ffmpeg());
+            cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+            if let Ok(out) = cmd.output() {
+                if out.stdout.len() >= pw*ph*3 {
+                    let img = egui::ColorImage::from_rgb([pw,ph], &out.stdout[..pw*ph*3]);
+                    let _ = tx.send(Msg::Preview(img));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
 }
 fn combo(ui:&mut egui::Ui,label:&str,cfg:&mut HashMap<String,String>,key:&str,opts:&[(&str,&str)]) {
-    ui.horizontal(|ui|{ ui.label(label);
+    ui.horizontal(|ui|{ ui.label(egui::RichText::new(label).color(MUTED));
         let cur=cfg.get(key).cloned().unwrap_or_default();
         let cur_label=opts.iter().find(|(v,_)|*v==cur).map(|(_,l)|*l).unwrap_or(&cur);
         egui::ComboBox::from_id_salt(key).selected_text(cur_label.to_string()).show_ui(ui,|ui|{
             for (v,l) in opts { if ui.selectable_label(cur==*v,*l).clicked(){ cfg.insert(key.into(),v.to_string()); } }
         });
     });
+}
+fn section(ui:&mut egui::Ui, title:&str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(title).strong().color(CYAN).size(13.0));
+    ui.separator();
 }
 impl eframe::App for App {
     fn update(&mut self, ctx:&egui::Context, _f:&mut eframe::Frame) {
@@ -809,21 +863,65 @@ impl eframe::App for App {
             Msg::Qr(img)=>self.qr_tex=Some(ctx.load_texture("qr",img,egui::TextureOptions::NEAREST)),
             Msg::Busy(b)=>{self.busy=b; if !b {self.live_since=None;}},
             Msg::Stats(s)=>self.stats=s,
+            Msg::Preview(img)=>self.preview_tex=Some(ctx.load_texture("preview",img,egui::TextureOptions::LINEAR)),
         }}
-        if self.busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
-        // tema solid kebun: hijau tua, krem, oranye
+        self.maybe_preview();
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
         let mut style=(*ctx.style()).clone();
-        style.visuals.panel_fill=egui::Color32::from_rgb(24,38,26);
-        style.visuals.window_fill=egui::Color32::from_rgb(24,38,26);
-        style.visuals.override_text_color=Some(egui::Color32::from_rgb(245,238,220));
-        style.visuals.widgets.inactive.bg_fill=egui::Color32::from_rgb(46,74,48);
-        style.visuals.widgets.hovered.bg_fill=egui::Color32::from_rgb(62,96,62);
-        style.visuals.selection.bg_fill=egui::Color32::from_rgb(232,130,30);
+        style.visuals.panel_fill=BG;
+        style.visuals.window_fill=BG;
+        style.visuals.override_text_color=Some(egui::Color32::WHITE);
+        style.visuals.widgets.inactive.bg_fill=PANEL2;
+        style.visuals.widgets.hovered.bg_fill=egui::Color32::from_rgb(52,56,72);
+        style.visuals.selection.bg_fill=PINK;
+        style.visuals.extreme_bg_color=egui::Color32::from_rgb(14,15,24);
         ctx.set_style(style);
-        egui::SidePanel::left("akun").exact_width(250.0).show(ctx,|ui|{
-            ui.heading("🌳 KEBON LIVE");
-            ui.label("Alat live TikTok ringan, tanpa Studio.");
-            ui.separator(); ui.strong("Akun");
+        let live=self.live_pid.lock().unwrap().is_some();
+        // ---- header kontrol live ----
+        egui::TopBottomPanel::top("header").exact_height(58.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(10.0)).show(ctx,|ui|{
+            ui.horizontal(|ui|{
+                ui.label(egui::RichText::new("♪").size(26.0).color(PINK).strong());
+                ui.vertical(|ui|{
+                    ui.label(egui::RichText::new("TikTok Studio Lite").size(17.0).strong());
+                    ui.label(egui::RichText::new("versi Rust · bukan aplikasi resmi TikTok").size(10.0).color(MUTED));
+                });
+                ui.add_space(18.0);
+                if let Some(t)=self.live_since {
+                    let s=t.elapsed().as_secs();
+                    ui.label(egui::RichText::new(format!("● LIVE {:02}:{:02}:{:02}",s/3600,(s%3600)/60,s%60))
+                        .color(PINK).strong().size(15.0));
+                } else {
+                    ui.label(egui::RichText::new("○ Tidak live").color(MUTED).size(14.0));
+                }
+                if !self.stats.is_empty(){ ui.label(egui::RichText::new(&self.stats).color(CYAN)); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if live || self.busy {
+                        let stop=egui::Button::new(egui::RichText::new("■ Akhiri Live").strong())
+                            .fill(egui::Color32::from_rgb(70,74,90)).min_size(egui::vec2(130.0,38.0));
+                        if ui.add(stop).clicked(){self.do_stop();}
+                        if self.busy && !live { ui.spinner(); }
+                    } else {
+                        let go=egui::Button::new(egui::RichText::new("▶ GO LIVE").strong().size(15.0))
+                            .fill(PINK).min_size(egui::vec2(140.0,38.0));
+                        if ui.add(go).clicked(){self.do_live();}
+                    }
+                });
+            });
+        });
+        // ---- log bawah ----
+        egui::TopBottomPanel::bottom("log").exact_height(128.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(8.0)).show(ctx,|ui|{
+            ui.label(egui::RichText::new("Log").strong().color(CYAN).size(12.0));
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui,|ui|{
+                for line in &self.log{ui.monospace(egui::RichText::new(line).size(11.0).color(MUTED));}
+            });
+        });
+        // ---- panel source kiri ----
+        egui::SidePanel::left("source").exact_width(272.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(10.0)).show(ctx,|ui|{
+            egui::ScrollArea::vertical().show(ui,|ui|{
+            section(ui,"AKUN");
             let accs=self.accounts.clone(); let cur=get(&self.cfg,"account","akun-utama");
             for a in &accs {
                 if ui.selectable_label(*a==cur,format!("👤 {a}")).clicked() && *a!=cur { self.switch_account(a.clone()); }
@@ -834,30 +932,32 @@ impl eframe::App for App {
                     let _=std::fs::write(accounts_dir().join(format!("{name}.txt")),"");
                     self.new_account.clear(); self.switch_account(name);
                 }});
-            if ui.button("🗑 Hapus akun aktif").clicked() {
-                let _=std::fs::remove_file(accounts_dir().join(format!("{cur}.txt")));
-                self.accounts=list_accounts();
-                if let Some(first)=self.accounts.first().cloned(){ self.switch_account(first); }
-            }
             ui.horizontal(|ui|{
                 if ui.add_enabled(!self.busy,egui::Button::new("Login QR")).clicked(){self.do_qr();}
                 if ui.button("Cek Akun").clicked(){self.do_whoami();}
+                if ui.button("🗑").on_hover_text("Hapus akun aktif").clicked() {
+                    let _=std::fs::remove_file(accounts_dir().join(format!("{cur}.txt")));
+                    self.accounts=list_accounts();
+                    if let Some(first)=self.accounts.first().cloned(){ self.switch_account(first); }
+                }
             });
-            if let Some(tex)=&self.qr_tex{ ui.image((tex.id(),egui::vec2(210.0,210.0))); }
-            ui.separator(); ui.strong("Statistik");
-            if let Some(t)=self.live_since {
-                let s=t.elapsed().as_secs();
-                ui.label(format!("🔴 LIVE {:02}:{:02}:{:02}",s/3600,(s%3600)/60,s%60));
-            } else { ui.label("⚪ Tidak live"); }
-            if !self.stats.is_empty(){ ui.label(&self.stats); }
-        });
-        egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("Pengaturan Live");
-            ui.horizontal(|ui|{ui.label("Judul:"); let mut v=get(&self.cfg,"title","");
-                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("title".into(),v);}});
-            combo(ui,"Capture:",&mut self.cfg,"capture",&[("desktop","Seluruh desktop"),("monitor","Display / monitor pilihan"),("window","Window pilihan"),("url","Browser source URL lokal")]);
+            if let Some(tex)=&self.qr_tex{ ui.image((tex.id(),egui::vec2(220.0,220.0))); }
+            section(ui,"SOURCE / SCENE");
+            let capture=get(&self.cfg,"capture","desktop");
+            for (v,label,desc) in [
+                ("desktop","🖥  Seluruh desktop","Tangkap semua layar"),
+                ("monitor","🖵  Display pilihan","Satu monitor tertentu"),
+                ("window","🪟  Window pilihan","Satu jendela aplikasi"),
+                ("url","🌐  Browser source","URL lokal, mis. Kebon Duren"),
+            ] {
+                let sel=capture==v;
+                let resp=ui.add(egui::Button::new(
+                    egui::RichText::new(format!("{label}\n{desc}")).size(12.0))
+                    .fill(if sel {PINK} else {PANEL2}).min_size(egui::vec2(248.0,40.0)));
+                if resp.clicked(){ self.cfg.insert("capture".into(),v.into()); }
+            }
             if ui.button("↻ Muat display / window / audio").clicked(){self.refresh_devices();}
-            if self.cfg.get("capture").map(|s|s.as_str())==Some("monitor") {
+            if capture=="monitor" {
                 let mons=self.monitors.clone();
                 egui::ComboBox::from_label("Display").selected_text(get(&self.cfg,"monitor_label","pilih display")).show_ui(ui,|ui|{
                     for m in &mons { if ui.selectable_label(false,m).clicked(){
@@ -867,19 +967,32 @@ impl eframe::App for App {
                         } } }
                 });
             }
-            if matches!(self.cfg.get("capture").map(|s|s.as_str()),Some("window")|Some("url")) {
-                ui.horizontal(|ui|{ui.label("Judul window:"); let mut v=get(&self.cfg,"window","");
-                    if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("window".into(),v);}});
+            if capture=="window" || capture=="url" {
+                ui.label(egui::RichText::new("Judul window:").color(MUTED));
+                let mut v=get(&self.cfg,"window","");
+                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("window".into(),v);}
                 let wins=self.windows.clone();
                 if !wins.is_empty(){ egui::ComboBox::from_label("Window").selected_text("pilih window").show_ui(ui,|ui|{
                     for w in &wins{ if ui.selectable_label(false,w).clicked(){self.cfg.insert("window".into(),w.clone());} }
                 });}
             }
-            if self.cfg.get("capture").map(|s|s.as_str())==Some("url") {
-                ui.horizontal(|ui|{ui.label("URL:"); let mut v=get(&self.cfg,"url","");
-                    if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("url".into(),v);}});
+            if capture=="url" {
+                ui.label(egui::RichText::new("URL browser source:").color(MUTED));
+                let mut v=get(&self.cfg,"url","");
+                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("url".into(),v);}
+                ui.label(egui::RichText::new("URL dibuka di browser, lalu window-nya ditangkap.").size(11.0).color(MUTED));
             }
-            ui.separator();
+            ui.checkbox(&mut self.preview_on,"Preview scene (mati saat live)");
+            });
+        });
+        // ---- panel kanan: pengaturan + chat ----
+        egui::SidePanel::right("kontrol").exact_width(300.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(10.0)).show(ctx,|ui|{
+            egui::ScrollArea::vertical().show(ui,|ui|{
+            section(ui,"PENGATURAN LIVE");
+            ui.label(egui::RichText::new("Judul live:").color(MUTED));
+            let mut v=get(&self.cfg,"title","");
+            if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("title".into(),v);}
             combo(ui,"Resolusi:",&mut self.cfg,"res",&[("720x1280","720×1280 portrait"),("1080x1920","1080×1920 portrait"),("1280x720","1280×720 landscape"),("1920x1080","1920×1080 landscape"),("540x960","540×960 hemat")]);
             if let Some(r)=self.cfg.get("res").cloned(){ if let Some((w,h))=r.split_once('x'){
                 self.cfg.insert("width".into(),w.into()); self.cfg.insert("height".into(),h.into()); } }
@@ -892,19 +1005,57 @@ impl eframe::App for App {
                 egui::ComboBox::from_label("Device audio").selected_text(get(&self.cfg,"audio","pilih device (muat dulu)")).show_ui(ui,|ui|{
                     for d in &devs{ if ui.selectable_label(false,d).clicked(){self.cfg.insert("audio".into(),d.clone());} }
                 });
-                ui.label("Desktop audio butuh device loopback (Stereo Mix / virtual-audio-capturer) di daftar.");
+                ui.label(egui::RichText::new("Suara desktop butuh device loopback (Stereo Mix / virtual-audio-capturer).").size(11.0).color(MUTED));
             }
-            ui.horizontal(|ui|{
-                if ui.button("💾 Simpan config").clicked(){self.save_cfg();self.log.push("Config tersimpan.".into());}
-                let live=self.live_pid.lock().unwrap().is_some();
-                let go=egui::Button::new("🔴 GO LIVE").fill(egui::Color32::from_rgb(200,40,30));
-                if ui.add_enabled(!self.busy&&!live,go).clicked(){self.do_live();}
-                if ui.add_enabled(live||self.busy,egui::Button::new("■ STOP")).clicked(){self.do_stop();}
-                if self.busy{ui.spinner();}
+            if ui.button("💾 Simpan config").clicked(){self.save_cfg();self.log.push("Config tersimpan.".into());}
+            section(ui,"CHAT & GIFT");
+            egui::Frame::none().fill(PANEL).inner_margin(10.0).rounding(8.0).show(ui,|ui|{
+                if live {
+                    ui.label(egui::RichText::new("● Live berjalan").color(PINK).strong());
+                    if !self.stats.is_empty(){ ui.label(&self.stats); }
+                } else {
+                    ui.label(egui::RichText::new("Belum live.").color(MUTED));
+                }
+                ui.label(egui::RichText::new("Feed chat/gift penuh belum ada di versi ini. Statistik penonton & like tampil di sini saat live. Untuk live interaktif (Kebon Duren), chat/gift dibaca server Kebon Duren sendiri.")
+                    .size(11.0).color(MUTED));
             });
-            ui.separator(); ui.strong("Log");
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui,|ui|{
-                for line in &self.log{ui.monospace(line);}
+            section(ui,"TENTANG");
+            ui.label(egui::RichText::new("TikTok Studio Lite versi Rust: satu exe ±4 MB, tanpa Electron, encode QuickSync. Bukan aplikasi resmi TikTok, pakai dengan risiko akun sendiri.")
+                    .size(11.0).color(MUTED));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Dibuat oleh Moga · github.com/mochmaulana347").size(11.0).color(CYAN).strong());
+                ui.label(egui::RichText::new("Ide, uji live, dan rilis: Moga (mochmaulana347).")
+                .size(11.0).color(MUTED));
+            });
+        });
+        // ---- preview tengah ----
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(10,11,18)).inner_margin(12.0)).show(ctx,|ui|{
+            let avail=ui.available_size();
+            let ph=(avail.y-64.0).max(200.0); let pw=(ph*9.0/16.0).min(avail.x-8.0);
+            ui.vertical_centered(|ui|{
+                egui::Frame::none().fill(egui::Color32::BLACK).rounding(10.0)
+                    .stroke(egui::Stroke::new(1.0, if live {PINK} else {PANEL2})).show(ui,|ui|{
+                    ui.set_min_size(egui::vec2(pw,ph));
+                    if let Some(tex)=&self.preview_tex {
+                        ui.image((tex.id(),egui::vec2(pw,ph)));
+                    } else {
+                        ui.allocate_ui(egui::vec2(pw,ph),|ui|{
+                            ui.centered_and_justified(|ui|{
+                                ui.label(egui::RichText::new(if self.preview_on {"Memuat preview scene…\n(butuh ffmpeg.exe di sebelah exe)"} else {"Preview mati"})
+                                    .color(MUTED).size(13.0));
+                            });
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                let cap=get(&self.cfg,"capture","desktop");
+                let cap_label=match cap.as_str(){"monitor"=>"Display pilihan","window"=>"Window pilihan","url"=>"Browser source",_=>"Seluruh desktop"};
+                ui.label(egui::RichText::new(format!("Scene: {cap_label} · {}×{} · {} fps · {} · {}",
+                    get(&self.cfg,"width","720"),get(&self.cfg,"height","1280"),
+                    get(&self.cfg,"fps","30"),get(&self.cfg,"bitrate","2500k"),
+                    if get(&self.cfg,"encoder","h264_qsv")=="h264_qsv" {"QuickSync"} else {"libx264"}))
+                    .color(MUTED).size(12.0));
             });
         });
     }
@@ -944,11 +1095,11 @@ fn main() {
         _ => {
             let options = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([980.0, 680.0])
-                    .with_title("Kebon Live Rust"),
+                    .with_inner_size([1280.0, 800.0])
+                    .with_title("TikTok Studio Lite — Rust"),
                 ..Default::default()
             };
-            let _ = eframe::run_native("Kebon Live Rust", options,
+            let _ = eframe::run_native("TikTok Studio Lite — Rust", options,
                 Box::new(|_cc| Ok(Box::new(App::new()))));
         }
     }

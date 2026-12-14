@@ -1,90 +1,164 @@
-# Kebon Live Rust — prototipe
+# TikTok Studio Lite — versi Rust
 
-Streaming paling ringan buat laptop kentang: Rust murni (std saja),
-tanpa Electron, tanpa Studio. Tangkap jendela browser Kebon Duren →
-encode QuickSync → push RTMP 720x1280 30fps.
+Alat live TikTok paling ringan buat laptop kentang: **satu exe ±4 MB, Rust
+murni, tanpa Electron**, encode QuickSync. UI-nya meniru TikTok LIVE Studio
+(header kontrol live, panel source, preview scene, pengaturan, chat,
+statistik) tapi jauh lebih ringan — cocok untuk laptop lama seperti
+ThinkPad T480.
+
+> **Penting:** ini **bukan aplikasi resmi TikTok** dan tidak berafiliasi
+> dengan TikTok/ByteDance. Nama "TikTok Studio Lite" hanya menggambarkan
+> fungsinya sebagai pengganti ringan LIVE Studio. Pakai dengan risiko akun
+> sendiri (termasuk risiko pembatasan/ban).
+
+**Dibuat oleh Moga** · [github.com/mochmaulana347](https://github.com/mochmaulana347)
+— ide, uji live di laptop kentang, dan rilis oleh Moga (mochmaulana347).
+
+## Fitur
+
+- **Login QR** langsung dari aplikasi, tanpa stream key.
+- **Multi akun**: gonta-ganti akun, sesi tersimpan terpisah per akun.
+- **Preview scene** di tengah, mirip LIVE Studio.
+- **Source / scene**: seluruh desktop, display/monitor pilihan, window
+  pilihan, browser source URL lokal (mis. `http://127.0.0.1:8770`).
+- **Pengaturan live**: judul, resolusi portrait/landscape/hemat, FPS,
+  bitrate, encoder QuickSync/libx264, audio silent/mic/desktop-loopback.
+- **Statistik** durasi live, penonton, dan like.
+- **Fallback otomatis**: kandidat push URL, window/desktop, QuickSync/
+  libx264 dicoba berurutan tanpa menutup room; error ffmpeg diterjemahkan
+  ke bahasa Indonesia di log.
+- **Tanpa Studio resmi**: tidak menjalankan Electron/MediaSDK TikTok.
+
+## Cara install
+
+1. Download `tiktok-studio-lite.exe` dari halaman **Releases** repo ini.
+2. Download **ffmpeg.exe** (build Windows, mis. dari gyan.dev — pilih
+   `ffmpeg-release-essentials.zip`, ambil `bin/ffmpeg.exe`).
+3. Taruh `ffmpeg.exe` **di folder yang sama** dengan
+   `tiktok-studio-lite.exe`. Tanpa ffmpeg, preview dan live tidak jalan.
+4. Double-click `tiktok-studio-lite.exe`. Kalau Windows SmartScreen
+   muncul, klik **More info → Run anyway** (exe belum ditandatangani).
+
+Tidak perlu install apa pun lagi. `curl.exe` sudah bawaan Windows 10/11.
+
+## Tutorial pakai
+
+### 1. Login QR
+
+1. Di panel kiri **AKUN**, klik **Login QR**.
+2. QR muncul di aplikasi. Scan pakai aplikasi TikTok di HP, lalu
+   konfirmasi login di HP.
+3. Log menampilkan `Login terkonfirmasi` dan nama akun. Klik **Cek Akun**
+   kapan pun untuk memastikan sesi masih aktif.
+
+Sesi login tersimpan lokal di folder `accounts/` di sebelah exe.
+**Jangan bagikan folder/file sesi itu ke siapa pun** — isinya cookie
+login akunmu. Hapus file sesi akun untuk logout.
+
+### 2. Gonta-ganti akun
+
+- Klik **+ Akun**, beri nama (mis. `akun-jualan`), lalu **Login QR**
+  untuk akun itu.
+- Klik nama akun di daftar untuk berpindah; tiap akun punya sesi sendiri.
+- Tombol 🗑 menghapus akun aktif (beserta sesinya).
+- Sesi lama dari versi sebelumnya otomatis menjadi `akun-utama`.
+
+### 3. Pilih source / scene
+
+Di panel kiri **SOURCE / SCENE**:
+
+| Source | Kapan dipakai |
+| --- | --- |
+| 🖥 Seluruh desktop | Paling gampang, tangkap semua layar |
+| 🖵 Display pilihan | Dua monitor, live hanya satu layar |
+| 🪟 Window pilihan | Satu aplikasi saja (game, browser, OBS) |
+| 🌐 Browser source | URL lokal seperti Kebon Duren `http://127.0.0.1:8770` |
+
+Klik **↻ Muat display / window / audio** dulu supaya daftar display,
+window, dan device audio terisi, lalu pilih dari dropdown.
+
+Catatan browser source: URL dibuka di browser default, lalu window-nya
+ditangkap. Pastikan judul window mengandung teks di kolom **Judul window**
+(default `Kebon`). Berbeda dengan LIVE Studio resmi yang memblokir URL
+`http://` lokal, cara ini tetap menampilkan browser source lokal di stream.
+
+Preview scene di tengah memperbarui diri tiap ±1,5 detik saat tidak live,
+dan mati otomatis saat live supaya tidak makan CPU. Bisa dimatikan lewat
+checkbox **Preview scene**.
+
+### 4. Atur kualitas (panel kanan)
+
+- **Judul live**: judul yang tampil ke penonton.
+- **Resolusi**: `720×1280 portrait` paling seimbang buat laptop kentang;
+  `540×960 hemat` kalau CPU masih berat; landscape untuk live game PC.
+- **FPS**: 30 cukup; 60 hanya kalau laptop kuat.
+- **Bitrate**: 2500 kbps standar; 1500 kbps untuk internet pelan.
+- **Encoder**: **QuickSync** (GPU Intel) paling ringan; kalau gagal,
+  aplikasi otomatis fallback ke libx264.
+- **Audio**: `Silent`, `Microphone`, atau suara desktop. Suara desktop
+  butuh device loopback (Stereo Mix / virtual-audio-capturer) — pilih
+  device-nya setelah klik **↻ Muat**.
+
+Klik **💾 Simpan config** supaya pengaturan tersimpan di `kebon-live.txt`
+di sebelah exe (nama file lama dipertahankan demi kompatibilitas).
+
+### 5. GO LIVE
+
+1. Pastikan akun, source, dan judul sudah benar; cek preview scene.
+2. Klik **▶ GO LIVE** merah di kanan atas.
+3. Aplikasi membuat room, mulai push RTMP, dan header menampilkan
+   `● LIVE 00:00:00` plus penonton/like.
+4. Klik **■ Akhiri Live** untuk berhenti; room ditutup otomatis.
+
+Jangan buka TikTok LIVE Studio resmi bersamaan saat live dengan aplikasi
+ini, dan tutup browser berat (Brave/Chrome banyak tab) kalau CPU penuh.
+
+## Troubleshooting
+
+| Gejala | Penyebab & solusi |
+| --- | --- |
+| Preview kosong / "Memuat preview scene…" terus | `ffmpeg.exe` belum di sebelah exe, atau window yang dipilih belum dibuka. |
+| `jendela dengan judul itu tidak ketemu` | Judul window berubah. Klik **↻ Muat**, pilih window dari dropdown, atau pakai source Seluruh desktop. |
+| `server TikTok menolak publish RTMP` | Kandidat push URL ditolak; aplikasi mencoba kandidat berikutnya otomatis. Kalau semua gagal, login QR ulang lalu GO LIVE lagi. |
+| `encoder QuickSync gagal` | Driver/GPU tidak mendukung; aplikasi fallback libx264. Turunkan resolusi ke 540×960. |
+| Login QR `session expired` | Hapus file sesi akun di `accounts/`, login QR ulang. |
+| QR tidak muncul / endpoint gagal | Cek internet; coba lagi, aplikasi mencoba beberapa host. |
+| Live gelap di HP penonton | Naikkan brightness scene/source, pastikan encoder QuickSync, cek preview sebelum live. |
+| CPU 100% / lag | Resolusi 540×960, FPS 24–30, bitrate 1500k, tutup browser dan Studio resmi, matikan preview. |
+| SmartScreen memblokir | **More info → Run anyway**. Exe belum code-signed. |
+
+Log di bagian bawah aplikasi selalu menyebut penyebab kegagalan dalam
+bahasa Indonesia — baca baris terakhirnya dulu.
+
+## Cara kerja (singkat)
+
+Login QR passport, cookie sesi disinkron antar domain TikTok,
+`create_info` + `createRoom` untuk membuat room dan mengambil push URL,
+lalu ffmpeg menangkap layar (gdigrab), encode QuickSync/libx264 format
+FLV ketat TikTok (profile main, keyframe 2 detik, AAC), dan push RTMP.
+Ping anchor berkala menjaga room tetap hidup; statistik penonton/like
+diambil dari room info.
 
 ## Batas jujur
 
-- **Butuh stream key TikTok.** Tanpa key, TikTok tidak membuka alamat
-  RTMP publik. Login QR + buat room tanpa key memakai protokol tertutup
-  Studio (signed request, metasec, session cookie, MediaSDK) — itulah
-  kenapa tiktok-studio-lite tetap menjalankan engine resmi TikTok.
-  Rust murni tidak bisa menggantikan itu secara sah/stabil.
-- Chat/gift tetap dibaca server Kebon Duren sendiri, bukan app ini.
-- Audio: isi `audio=` nama device DirectShow bila ada virtual cable;
-  kosong = senyap.
+- Feed **chat/gift penuh belum ada**; yang tampil statistik penonton/like.
+  Untuk live interaktif, chat/gift dibaca aplikasi pendampingmu sendiri.
+- Suara desktop butuh device loopback; tanpa itu pilih mic/silent.
+- Protokol login/room adalah protokol tertutup TikTok yang bisa berubah
+  kapan saja; aplikasi bisa berhenti bekerja setelah update TikTok.
+- Risiko pembatasan akun ada karena ini bukan klien resmi.
 
-## Pakai
-
-1. Taruh `ffmpeg.exe` di sebelah `kebon-live-rust.exe`.
-2. Buat `kebon-live.txt` di sebelah exe:
+## Build sendiri
 
 ```
-rtmp=rtmps://alamat-ingest-dari-tiktok
-key=STREAM_KEY_KAMU
-window=Kebon Duren
-encoder=h264_qsv
-bitrate=2500k
-fps=30
+cargo build --release
 ```
 
-3. Buka Kebon Duren di browser (judul jendela mengandung "Kebon Duren"),
-   jalankan exe. Ctrl+C berhenti.
-4. Encoder QuickSync gagal → otomatis fallback libx264 veryfast.
+Hasilnya `target/release/tiktok-studio-lite.exe`. Rilis resmi dibangun
+otomatis oleh GitHub Actions setiap tag `v*`.
 
-Stream key jangan dibagikan ke siapa pun, termasuk chat.
+## Kredit
 
-## Reverse total (v0.2.0, eksperimen, risiko akun sendiri)
-
-Port parameter bridge tiktok-studio-lite ke Rust murni, tanpa Electron/
-MediaSDK: QR login passport, cookie jar lokal, create_info + createRoom
-persis form bridge, ping anchor, push RTMP ffmpeg QuickSync.
-
-```
-kebon-live-rust.exe qr      # scan QR TikTok, sesi tersimpan lokal
-kebon-live-rust.exe whoami  # cek akun
-kebon-live-rust.exe create  # tes buat room, lihat push_url/status
-kebon-live-rust.exe live    # buat room + langsung push jendela Kebon
-```
-
-Tembok yang diuji: bridge asli menandatangani request lewat
-electron.ttnet + metaSecOV native binary resmi. Prototipe ini mengirim
-request polos via curl.exe. Kalau server menolak signed-request,
-`create` berhenti dengan status_code/message sebagai bukti — di titik
-itu reverse total mentok tanpa binary resmi. `kebon-session.txt` berisi
-cookie login: jangan dibagikan, hapus untuk logout.
-
-## GUI (v0.3.0)
-
-Double-click exe = GUI: tombol **Login QR** (QR tampil, scan HP),
-**Cek Akun**, **Buat Room**, **Go Live**, **Stop**, log di bawah.
-Judul live dan jendela yang ditangkap bisa diedit di GUI.
-
-Perbaikan QR: request passport sekarang membawa parameter bridge lengkap
-(`aid=8311`, `app_name=tiktok_live_studio`, `channel=studio`,
-`device_platform=windows`, versi 1.41.2, `device_id`/`install_id`
-persisten di `kebon-device.txt`). Tanpa itu passport balas
-`error_code 3 Enter the correct parameter`. Teruji: QR + token keluar,
-polling status `new`.
-
-## v0.4.0 — fix sesi QR + push_url
-
-- Cookie sesi dikelola sendiri dan disinkron antar semua domain assurance
-  (tiktok.com, tiktokv.com/.us/.eu, tiktokw) persis bridge; jar curl lama
-  menyimpan per-domain sehingga `account/info` di www.tiktok.com bilang
-  "session expired" padahal baru scan. `sessionid` disintesis dari
-  `sessionid_ss`, `uid_tt` dari `uid_tt_ss`, sesi bagus tidak ditimpa kosong,
-  format jar lama tetap terbaca.
-- `client_secret` disuntik ke QR seperti bridge; polling web+mobile semua
-  domain, winner client_secret cocok, `redirect_url` diikuti.
-- `createRoom` mem-parse `data.stream_url.push_urls[]` / `rtmp_push_url`
-  bersarang (utamakan `rtmp://` untuk ffmpeg, bukan `rtmpq://`), log ringkas
-  `status_code`/`message` saja, push_url dipakai utuh termasuk query token.
-
-## v1.0 Alat Live Utuh
-- Multi-akun: sesi terpisah di folder `accounts/`, tambah/hapus/pilih akun, Login QR per akun. Sesi lama otomatis jadi `akun-utama`.
-- Config tersimpan `kebon-live.txt`: judul, resolusi, fps, bitrate, encoder QuickSync/libx264, audio silent/mic/desktop-loopback.
-- Capture: seluruh desktop, display/monitor pilihan, window pilihan, browser source URL lokal (dibuka di browser lalu window-nya ditangkap).
-- Statistik durasi + penonton/like, log, GO LIVE/STOP jelas.
-- Chat/gift feed penuh belum ada; statistik penonton/like dari room info. Chat/gift tetap dibaca server Kebon Duren.
+Dibuat oleh **Moga** ([@mochmaulana347](https://github.com/mochmaulana347)).
+Terima kasih sudah mencoba — laporan bug dan hasil tes di laptopmu sangat
+membantu.
