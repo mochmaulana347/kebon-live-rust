@@ -102,7 +102,33 @@ fn with_common(url: &str) -> String {
     format!("{url}{sep}{}", common_query())
 }
 
-fn jar_path() -> PathBuf { exe_dir().join("kebon-session.txt") }
+static SESSION_FILE: Mutex<Option<String>> = Mutex::new(None);
+fn set_session_file(name: &str) { *SESSION_FILE.lock().unwrap() = Some(name.to_string()); }
+fn jar_path() -> PathBuf {
+    let name = SESSION_FILE.lock().unwrap().clone().unwrap_or_else(|| "kebon-session.txt".into());
+    if name.contains('/') || name.contains('\\') { exe_dir().join(name) } else { exe_dir().join(name) }
+}
+fn accounts_dir() -> PathBuf { let d = exe_dir().join("accounts"); let _ = std::fs::create_dir_all(&d); d }
+fn list_accounts() -> Vec<String> {
+    let mut v = Vec::new();
+    // migrasi sesi lama jadi akun pertama
+    let old = exe_dir().join("kebon-session.txt");
+    if old.exists() && !accounts_dir().join("akun-utama.txt").exists() {
+        let _ = std::fs::copy(&old, accounts_dir().join("akun-utama.txt"));
+    }
+    if let Ok(rd) = std::fs::read_dir(accounts_dir()) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str().and_then(|n| n.strip_suffix(".txt")) { v.push(n.to_string()); }
+        }
+    }
+    v.sort(); v
+}
+fn save_config(cfg: &HashMap<String,String>) {
+    let mut keys: Vec<_> = cfg.keys().collect(); keys.sort();
+    let mut text = String::from("# Kebon Live Rust config\n");
+    for k in keys { text.push_str(&format!("{k}={}\n", cfg[k])); }
+    let _ = std::fs::write(exe_dir().join("kebon-live.txt"), text);
+}
 
 // Cookie sesi dikelola sendiri (bukan jar curl): cookie dari domain assurance
 // mana pun (tiktokv.com/.us/.eu) disinkron ke semua host TikTok, persis
@@ -486,28 +512,41 @@ fn ping_anchor(room: &str, stream: &str, status: &str, log: &dyn Fn(String)) {
 
 fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<String> {
     let window = get(cfg, "window", "");
+    let capture = get(cfg, "capture", "desktop");
+    let audio_mode = get(cfg, "audio_mode", "silent");
     let audio = get(cfg, "audio", "");
     let encoder = get(cfg, "encoder", "h264_qsv");
     let bitrate = get(cfg, "bitrate", "2500k");
     let fps = get(cfg, "fps", "30");
-    let mut a: Vec<String> = vec![
-        "-hide_banner".into(), "-loglevel".into(), "info".into(),
-        "-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
-        "-draw_mouse".into(), "0".into(), "-i".into(),
-        if window.is_empty() { "desktop".into() } else { format!("title={window}") },
-    ];
-    if audio.is_empty() {
+    let (ow, oh) = (get(cfg,"width","720"), get(cfg,"height","1280"));
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "info".into(),
+        "-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(), "-draw_mouse".into(), "0".into()];
+    if capture == "monitor" {
+        // monitor= x,y,w,h
+        let m = get(cfg, "monitor", "0,0,1920,1080");
+        let parts: Vec<&str> = m.split(',').collect();
+        if parts.len() == 4 {
+            a.extend(["-offset_x".into(), parts[0].into(), "-offset_y".into(), parts[1].into(),
+                      "-video_size".into(), format!("{}x{}", parts[2], parts[3])]);
+        }
+        a.extend(["-i".into(), "desktop".into()]);
+    } else if capture == "window" && !window.is_empty() {
+        a.extend(["-i".into(), format!("title={window}")]);
+    } else {
+        a.extend(["-i".into(), "desktop".into()]);
+    }
+    if audio_mode == "silent" || audio.is_empty() {
         a.extend(["-f".into(), "lavfi".into(), "-i".into(),
                   "anullsrc=channel_layout=stereo:sample_rate=44100".into()]);
     } else {
         a.extend(["-f".into(), "dshow".into(), "-i".into(), format!("audio={audio}")]);
     }
-    let vf = format!("scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
+    let vf = format!("scale={ow}:{oh}:force_original_aspect_ratio=decrease,pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
     a.extend(["-vf".into(), vf, "-c:v".into(), encoder.clone(),
               "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
               "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate,
-              "-bufsize".into(), "5000k".into(), "-g".into(), "60".into(),
-              "-keyint_min".into(), "60".into(), "-sc_threshold".into(), "0".into(),
+              "-bufsize".into(), "5000k".into(), "-g".into(), (fps.parse::<i32>().unwrap_or(30)*2).to_string(),
+              "-keyint_min".into(), (fps.parse::<i32>().unwrap_or(30)*2).to_string(), "-sc_threshold".into(), "0".into(),
               "-r".into(), fps]);
     if encoder == "libx264" {
         a.extend(["-preset".into(), "veryfast".into()]);
@@ -625,193 +664,247 @@ fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String
 }
 
 // ---------- GUI ----------
-enum Msg { Log(String), Qr(egui::ColorImage), Busy(bool), LivePid(Option<u32>) }
+enum Msg { Log(String), Qr(egui::ColorImage), Busy(bool), Stats(String) }
 
 struct App {
-    rx: Receiver<Msg>,
-    tx: Sender<Msg>,
-    log: Vec<String>,
-    qr_tex: Option<egui::TextureHandle>,
-    title: String,
-    window: String,
-    busy: bool,
-    windows: Vec<String>,
-    live_pid: Arc<Mutex<Option<u32>>>,
-    stop_flag: Arc<AtomicBool>,
+    rx: Receiver<Msg>, tx: Sender<Msg>, log: Vec<String>, qr_tex: Option<egui::TextureHandle>,
+    cfg: HashMap<String,String>, busy: bool, windows: Vec<String>, monitors: Vec<String>,
+    audio_devices: Vec<String>, accounts: Vec<String>, new_account: String,
+    live_pid: Arc<Mutex<Option<u32>>>, stop_flag: Arc<AtomicBool>,
+    live_since: Option<std::time::Instant>, stats: String,
 }
-
 impl App {
     fn new() -> Self {
         let (tx, rx) = channel();
-        let cfg = load_config();
-        Self {
-            rx, tx,
-            log: vec!["Kebon Live Rust — klik Login QR, scan pakai HP.".into(),
-                      "ffmpeg.exe taruh di sebelah exe ini.".into()],
-            qr_tex: None,
-            title: get(&cfg, "title", "Kebon Duren Live"),
-            window: get(&cfg, "window", ""),
-            busy: false,
-            windows: Vec::new(),
-            live_pid: Arc::new(Mutex::new(None)),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+        let mut cfg = load_config();
+        for (k,v) in [("title","Kebon Duren Live"),("capture","desktop"),("width","720"),("height","1280"),
+            ("fps","30"),("bitrate","2500k"),("encoder","h264_qsv"),("audio_mode","silent"),
+            ("url","http://127.0.0.1:8770"),("account","akun-utama")] {
+            cfg.entry(k.into()).or_insert_with(|| v.into());
         }
+        let accounts = list_accounts();
+        let acc = cfg["account"].clone();
+        set_session_file(&format!("accounts/{acc}.txt"));
+        Self { rx, tx, log: vec!["Kebon Live — alat live utuh tanpa Studio.".into(),
+            "Pilih akun, atur capture, klik GO LIVE.".into()], qr_tex: None, cfg, busy: false,
+            windows: Vec::new(), monitors: Vec::new(), audio_devices: Vec::new(),
+            accounts, new_account: String::new(), live_pid: Arc::new(Mutex::new(None)),
+            stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new() }
     }
-    fn logger(tx: Sender<Msg>) -> impl Fn(String) {
-        move |s| { let _ = tx.send(Msg::Log(s)); }
+    fn logger(tx: Sender<Msg>) -> impl Fn(String) { move |s| { let _ = tx.send(Msg::Log(s)); } }
+    fn save_cfg(&self) { save_config(&self.cfg); }
+    fn switch_account(&mut self, name: String) {
+        self.cfg.insert("account".into(), name.clone());
+        set_session_file(&format!("accounts/{name}.txt"));
+        self.save_cfg(); self.accounts = list_accounts();
+        self.log.push(format!("Akun aktif: {name}. Klik Cek Akun / Login QR."));
+        self.do_whoami();
     }
     fn do_qr(&mut self) {
-        self.busy = true;
-        let tx = self.tx.clone();
+        self.busy = true; let tx = self.tx.clone();
         std::thread::spawn(move || {
             let log = Self::logger(tx.clone());
             if let Some(qr) = fetch_qr(&log) {
                 match qrcode::QrCode::new(qr.index_url.as_bytes()) {
                     Ok(code) => {
-                        let w = code.width();
-                        let colors = code.to_colors();
-                        let scale = 6usize; let quiet = 4usize;
-                        let size = (w + quiet * 2) * scale;
-                        let mut px = vec![255u8; size * size * 4];
-                        for y in 0..w { for x in 0..w {
-                            if colors[y * w + x] == qrcode::Color::Dark {
-                                for dy in 0..scale { for dx in 0..scale {
-                                    let px_x = (x + quiet) * scale + dx;
-                                    let px_y = (y + quiet) * scale + dy;
-                                    let i = (px_y * size + px_x) * 4;
-                                    px[i] = 0; px[i + 1] = 0; px[i + 2] = 0;
-                                } }
-                            }
-                        } }
-                        let _ = tx.send(Msg::Qr(egui::ColorImage::from_rgba_unmultiplied([size, size], &px)));
-                        log("Scan QR di atas pakai aplikasi TikTok.".into());
-                        if poll_qr(&qr, &log) { whoami(&log); }
+                        let w = code.width(); let colors = code.to_colors();
+                        let scale = 6usize; let quiet = 4usize; let size = (w + quiet*2)*scale;
+                        let mut px = vec![255u8; size*size*4];
+                        for y in 0..w { for x in 0..w { if colors[y*w+x]==qrcode::Color::Dark {
+                            for dy in 0..scale { for dx in 0..scale {
+                                let i = (((y+quiet)*scale+dy)*size + (x+quiet)*scale+dx)*4;
+                                px[i]=0; px[i+1]=0; px[i+2]=0;
+                            } }
+                        } } }
+                        let _ = tx.send(Msg::Qr(egui::ColorImage::from_rgba_unmultiplied([size,size],&px)));
+                        log("Scan QR pakai aplikasi TikTok.".into());
+                        if poll_qr(&qr,&log) { whoami(&log); }
                     }
-                    Err(e) => log(format!("QR gagal dibuat: {e}")),
+                    Err(e) => log(format!("QR gagal: {e}")),
                 }
-            } else {
-                log("Gagal ambil QR. Cek internet, coba lagi.".into());
-            }
+            } else { log("Gagal ambil QR. Cek internet.".into()); }
             let _ = tx.send(Msg::Busy(false));
         });
     }
-    fn do_whoami(&mut self) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || whoami(&Self::logger(tx)));
-    }
-    fn do_create(&mut self) {
-        self.busy = true;
-        let tx = self.tx.clone();
-        let title = self.title.clone();
-        std::thread::spawn(move || {
-            let log = Self::logger(tx.clone());
-            match create_room(&title, &log) {
-                Some((room, stream, _push)) => log(format!("Room OK: {room} stream {stream} (push_url disembunyikan)")),
-                None => log("MENTOK: createRoom tidak memberi push_url. Lihat status_code/message di log.".into()),
-            }
-            let _ = tx.send(Msg::Busy(false));
-        });
-    }
+    fn do_whoami(&mut self) { let tx=self.tx.clone(); std::thread::spawn(move|| whoami(&Self::logger(tx))); }
     fn do_live(&mut self) {
-        self.busy = true;
-        self.stop_flag.store(false, Ordering::SeqCst);
-        let tx = self.tx.clone();
-        let title = self.title.clone();
-        let window = self.window.clone();
-        let live_pid = self.live_pid.clone();
-        let stop_flag = self.stop_flag.clone();
+        self.save_cfg(); self.busy = true; self.stop_flag.store(false, Ordering::SeqCst);
+        self.live_since = Some(std::time::Instant::now());
+        // browser source: buka URL di browser default, capture window-nya
+        if self.cfg.get("capture").map(|s|s.as_str())==Some("url") {
+            let url = get(&self.cfg,"url","http://127.0.0.1:8770");
+            self.log.push(format!("Membuka browser source {url} ..."));
+            #[cfg(windows)] { let _ = Command::new("cmd").args(["/C","start","",&url]).spawn(); }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if get(&self.cfg,"window","").is_empty() { self.cfg.insert("window".into(),"Kebon".into()); }
+            self.cfg.insert("capture".into(),"window".into());
+        }
+        let tx=self.tx.clone(); let cfg=self.cfg.clone();
+        let title=get(&cfg,"title","Kebon Duren Live");
+        let live_pid=self.live_pid.clone(); let stop_flag=self.stop_flag.clone();
         std::thread::spawn(move || {
-            let log = Self::logger(tx.clone());
-            let mut cfg = load_config();
-            cfg.insert("window".into(), window);
-            let Some((room, stream, push)) = create_room(&title, &log) else {
-                log("MENTOK: createRoom tidak memberi push_url, live batal.".into());
-                let _ = tx.send(Msg::Busy(false));
-                return;
+            let log=Self::logger(tx.clone());
+            let Some((room,stream,push))=create_room(&title,&log) else {
+                log("MENTOK: createRoom tidak memberi push_url.".into());
+                let _=tx.send(Msg::Busy(false)); return;
             };
-            log(format!("Room {room} dibuat. Mulai push..."));
-            let (r2, s2, stop2, tx2) = (room.clone(), stream.clone(), stop_flag.clone(), tx.clone());
-            std::thread::spawn(move || {
-                let log2 = Self::logger(tx2);
+            log(format!("Room {room} dibuat. Push mulai..."));
+            let (r2,s2,stop2,tx2)=(room.clone(),stream.clone(),stop_flag.clone(),tx.clone());
+            std::thread::spawn(move||{
+                let log2=Self::logger(tx2.clone());
                 while !stop2.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_secs(5));
-                    if !stop2.load(Ordering::SeqCst) { ping_anchor(&r2, &s2, "2", &log2); }
+                    if stop2.load(Ordering::SeqCst){break;}
+                    ping_anchor(&r2,&s2,"2",&log2);
+                    // statistik penonton
+                    let resp=curl_req(&format!("https://webcast.tiktokv.com/webcast/room/info/?room_id={r2}"),None);
+                    let users=json_str(&resp,"user_count").unwrap_or_else(||"-".into());
+                    let likes=json_str(&resp,"like_count").unwrap_or_else(||"-".into());
+                    let _=tx2.send(Msg::Stats(format!("Penonton: {users} · Like: {likes}")));
                 }
             });
-            run_push(&cfg, &push, &log, &stop_flag, &live_pid);
-            let _ = tx.send(Msg::LivePid(None));
-            stop_flag.store(true, Ordering::SeqCst);
-            ping_anchor(&room, &stream, "4", &log);
+            run_push(&cfg,&push,&log,&stop_flag,&live_pid);
+            stop_flag.store(true,Ordering::SeqCst);
+            ping_anchor(&room,&stream,"4",&log);
             log("Live selesai, room ditutup.".into());
-            let _ = tx.send(Msg::Busy(false));
+            let _=tx.send(Msg::Busy(false));
         });
     }
     fn do_stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(pid) = *self.live_pid.lock().unwrap() {
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
-            self.log.push("Stop dikirim ke ffmpeg.".into());
+        self.stop_flag.store(true,Ordering::SeqCst); self.live_since=None;
+        if let Some(pid)=*self.live_pid.lock().unwrap() {
+            let _=Command::new("taskkill").args(["/PID",&pid.to_string(),"/F"]).output();
+            self.log.push("Stop dikirim.".into());
         }
     }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Log(s) => self.log.push(s),
-                Msg::Qr(img) => self.qr_tex = Some(ctx.load_texture("qr", img, egui::TextureOptions::NEAREST)),
-                Msg::Busy(b) => self.busy = b,
-                Msg::LivePid(_) => {}
-            }
+    fn refresh_devices(&mut self) {
+        let out=Command::new("powershell").args(["-NoProfile","-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { \"$($_.DeviceName) $($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height) primary=$($_.Primary)\" }"]).output();
+        if let Ok(o)=out { self.monitors=String::from_utf8_lossy(&o.stdout).lines().map(|l|l.trim().to_string()).filter(|l|!l.is_empty()).collect(); }
+        let out=Command::new("powershell").args(["-NoProfile","-Command",
+            "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object {$_.MainWindowTitle}"]).output();
+        if let Ok(o)=out { self.windows=String::from_utf8_lossy(&o.stdout).lines().map(|l|l.trim().to_string()).filter(|l|!l.is_empty()).collect(); }
+        let out=Command::new(find_ffmpeg()).args(["-hide_banner","-list_devices","true","-f","dshow","-i","dummy"]).output();
+        if let Ok(o)=out {
+            let text=String::from_utf8_lossy(&o.stderr).to_string();
+            self.audio_devices=text.lines().filter(|l|l.contains("(audio)"))
+                .filter_map(|l|l.split('"').nth(1).map(|s|s.to_string())).collect();
         }
-        if self.busy { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Kebon Live Rust");
-            ui.label("Live Kebon Duren tanpa Studio. Login QR → Go Live.");
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, egui::Button::new("Login QR")).clicked() { self.do_qr(); }
-                if ui.button("Cek Akun").clicked() { self.do_whoami(); }
-                if ui.add_enabled(!self.busy, egui::Button::new("Buat Room")).clicked() { self.do_create(); }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Judul live:");
-                ui.text_edit_singleline(&mut self.title);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Jendela (kosong=desktop):");
-                ui.text_edit_singleline(&mut self.window);
-                if ui.button("Daftar Jendela").clicked() {
-                    let out = Command::new("powershell").args(["-NoProfile","-Command",
-                        "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object {$_.MainWindowTitle}"])
-                        .output();
-                    if let Ok(o) = out {
-                        self.windows = String::from_utf8_lossy(&o.stdout).lines()
-                            .map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-                    }
-                }
-            });
-            if !self.windows.is_empty() {
-                let wins = self.windows.clone();
-                egui::ComboBox::from_label("Pilih jendela")
-                    .selected_text(if self.window.is_empty() { "desktop".into() } else { self.window.clone() })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.window, String::new(), "desktop (seluruh layar)");
-                        for w in &wins { ui.selectable_value(&mut self.window, w.clone(), w); }
-                    });
+        self.log.push(format!("Display: {} · Window: {} · Audio: {}",self.monitors.len(),self.windows.len(),self.audio_devices.len()));
+    }
+}
+fn combo(ui:&mut egui::Ui,label:&str,cfg:&mut HashMap<String,String>,key:&str,opts:&[(&str,&str)]) {
+    ui.horizontal(|ui|{ ui.label(label);
+        let cur=cfg.get(key).cloned().unwrap_or_default();
+        let cur_label=opts.iter().find(|(v,_)|*v==cur).map(|(_,l)|*l).unwrap_or(&cur);
+        egui::ComboBox::from_id_salt(key).selected_text(cur_label.to_string()).show_ui(ui,|ui|{
+            for (v,l) in opts { if ui.selectable_label(cur==*v,*l).clicked(){ cfg.insert(key.into(),v.to_string()); } }
+        });
+    });
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx:&egui::Context, _f:&mut eframe::Frame) {
+        while let Ok(m)=self.rx.try_recv(){ match m{
+            Msg::Log(s)=>self.log.push(s),
+            Msg::Qr(img)=>self.qr_tex=Some(ctx.load_texture("qr",img,egui::TextureOptions::NEAREST)),
+            Msg::Busy(b)=>{self.busy=b; if !b {self.live_since=None;}},
+            Msg::Stats(s)=>self.stats=s,
+        }}
+        if self.busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
+        // tema solid kebun: hijau tua, krem, oranye
+        let mut style=(*ctx.style()).clone();
+        style.visuals.panel_fill=egui::Color32::from_rgb(24,38,26);
+        style.visuals.window_fill=egui::Color32::from_rgb(24,38,26);
+        style.visuals.override_text_color=Some(egui::Color32::from_rgb(245,238,220));
+        style.visuals.widgets.inactive.bg_fill=egui::Color32::from_rgb(46,74,48);
+        style.visuals.widgets.hovered.bg_fill=egui::Color32::from_rgb(62,96,62);
+        style.visuals.selection.bg_fill=egui::Color32::from_rgb(232,130,30);
+        ctx.set_style(style);
+        egui::SidePanel::left("akun").exact_width(250.0).show(ctx,|ui|{
+            ui.heading("🌳 KEBON LIVE");
+            ui.label("Alat live TikTok ringan, tanpa Studio.");
+            ui.separator(); ui.strong("Akun");
+            let accs=self.accounts.clone(); let cur=get(&self.cfg,"account","akun-utama");
+            for a in &accs {
+                if ui.selectable_label(*a==cur,format!("👤 {a}")).clicked() && *a!=cur { self.switch_account(a.clone()); }
             }
-            ui.horizontal(|ui| {
-                let live = self.live_pid.lock().unwrap().is_some();
-                if ui.add_enabled(!self.busy && !live, egui::Button::new("▶ Go Live")).clicked() { self.do_live(); }
-                if ui.add_enabled(live, egui::Button::new("■ Stop")).clicked() { self.do_stop(); }
-                if self.busy { ui.spinner(); }
+            ui.horizontal(|ui|{ ui.text_edit_singleline(&mut self.new_account);
+                if ui.button("+ Akun").clicked() && !self.new_account.trim().is_empty() {
+                    let name=self.new_account.trim().replace(' ',"-");
+                    let _=std::fs::write(accounts_dir().join(format!("{name}.txt")),"");
+                    self.new_account.clear(); self.switch_account(name);
+                }});
+            if ui.button("🗑 Hapus akun aktif").clicked() {
+                let _=std::fs::remove_file(accounts_dir().join(format!("{cur}.txt")));
+                self.accounts=list_accounts();
+                if let Some(first)=self.accounts.first().cloned(){ self.switch_account(first); }
+            }
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!self.busy,egui::Button::new("Login QR")).clicked(){self.do_qr();}
+                if ui.button("Cek Akun").clicked(){self.do_whoami();}
             });
-            if let Some(tex) = &self.qr_tex {
-                ui.image((tex.id(), egui::vec2(240.0, 240.0)));
+            if let Some(tex)=&self.qr_tex{ ui.image((tex.id(),egui::vec2(210.0,210.0))); }
+            ui.separator(); ui.strong("Statistik");
+            if let Some(t)=self.live_since {
+                let s=t.elapsed().as_secs();
+                ui.label(format!("🔴 LIVE {:02}:{:02}:{:02}",s/3600,(s%3600)/60,s%60));
+            } else { ui.label("⚪ Tidak live"); }
+            if !self.stats.is_empty(){ ui.label(&self.stats); }
+        });
+        egui::CentralPanel::default().show(ctx,|ui|{
+            ui.heading("Pengaturan Live");
+            ui.horizontal(|ui|{ui.label("Judul:"); let mut v=get(&self.cfg,"title","");
+                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("title".into(),v);}});
+            combo(ui,"Capture:",&mut self.cfg,"capture",&[("desktop","Seluruh desktop"),("monitor","Display / monitor pilihan"),("window","Window pilihan"),("url","Browser source URL lokal")]);
+            if ui.button("↻ Muat display / window / audio").clicked(){self.refresh_devices();}
+            if self.cfg.get("capture").map(|s|s.as_str())==Some("monitor") {
+                let mons=self.monitors.clone();
+                egui::ComboBox::from_label("Display").selected_text(get(&self.cfg,"monitor_label","pilih display")).show_ui(ui,|ui|{
+                    for m in &mons { if ui.selectable_label(false,m).clicked(){
+                        if let Some(bounds)=m.split_whitespace().nth(1){
+                            self.cfg.insert("monitor".into(),bounds.to_string());
+                            self.cfg.insert("monitor_label".into(),m.clone());
+                        } } }
+                });
+            }
+            if matches!(self.cfg.get("capture").map(|s|s.as_str()),Some("window")|Some("url")) {
+                ui.horizontal(|ui|{ui.label("Judul window:"); let mut v=get(&self.cfg,"window","");
+                    if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("window".into(),v);}});
+                let wins=self.windows.clone();
+                if !wins.is_empty(){ egui::ComboBox::from_label("Window").selected_text("pilih window").show_ui(ui,|ui|{
+                    for w in &wins{ if ui.selectable_label(false,w).clicked(){self.cfg.insert("window".into(),w.clone());} }
+                });}
+            }
+            if self.cfg.get("capture").map(|s|s.as_str())==Some("url") {
+                ui.horizontal(|ui|{ui.label("URL:"); let mut v=get(&self.cfg,"url","");
+                    if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("url".into(),v);}});
             }
             ui.separator();
-            egui::ScrollArea::vertical().stick_to_bottom(true).max_height(260.0).show(ui, |ui| {
-                for line in &self.log { ui.monospace(line); }
+            combo(ui,"Resolusi:",&mut self.cfg,"res",&[("720x1280","720×1280 portrait"),("1080x1920","1080×1920 portrait"),("1280x720","1280×720 landscape"),("1920x1080","1920×1080 landscape"),("540x960","540×960 hemat")]);
+            if let Some(r)=self.cfg.get("res").cloned(){ if let Some((w,h))=r.split_once('x'){
+                self.cfg.insert("width".into(),w.into()); self.cfg.insert("height".into(),h.into()); } }
+            combo(ui,"FPS:",&mut self.cfg,"fps",&[("24","24"),("30","30"),("60","60")]);
+            combo(ui,"Bitrate:",&mut self.cfg,"bitrate",&[("1500k","1500 kbps hemat"),("2500k","2500 kbps"),("4000k","4000 kbps"),("6000k","6000 kbps")]);
+            combo(ui,"Encoder:",&mut self.cfg,"encoder",&[("h264_qsv","QuickSync (ringan)"),("libx264","libx264 CPU")]);
+            combo(ui,"Audio:",&mut self.cfg,"audio_mode",&[("silent","Silent"),("mic","Microphone"),("desktop","Suara desktop / loopback")]);
+            if self.cfg.get("audio_mode").map(|s|s.as_str())!=Some("silent") {
+                let devs=self.audio_devices.clone();
+                egui::ComboBox::from_label("Device audio").selected_text(get(&self.cfg,"audio","pilih device (muat dulu)")).show_ui(ui,|ui|{
+                    for d in &devs{ if ui.selectable_label(false,d).clicked(){self.cfg.insert("audio".into(),d.clone());} }
+                });
+                ui.label("Desktop audio butuh device loopback (Stereo Mix / virtual-audio-capturer) di daftar.");
+            }
+            ui.horizontal(|ui|{
+                if ui.button("💾 Simpan config").clicked(){self.save_cfg();self.log.push("Config tersimpan.".into());}
+                let live=self.live_pid.lock().unwrap().is_some();
+                let go=egui::Button::new("🔴 GO LIVE").fill(egui::Color32::from_rgb(200,40,30));
+                if ui.add_enabled(!self.busy&&!live,go).clicked(){self.do_live();}
+                if ui.add_enabled(live||self.busy,egui::Button::new("■ STOP")).clicked(){self.do_stop();}
+                if self.busy{ui.spinner();}
+            });
+            ui.separator(); ui.strong("Log");
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui,|ui|{
+                for line in &self.log{ui.monospace(line);}
             });
         });
     }
@@ -851,7 +944,7 @@ fn main() {
         _ => {
             let options = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([460.0, 640.0])
+                    .with_inner_size([980.0, 680.0])
                     .with_title("Kebon Live Rust"),
                 ..Default::default()
             };

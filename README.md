@@ -81,3 +81,10 @@ polling status `new`.
 - `createRoom` mem-parse `data.stream_url.push_urls[]` / `rtmp_push_url`
   bersarang (utamakan `rtmp://` untuk ffmpeg, bukan `rtmpq://`), log ringkas
   `status_code`/`message` saja, push_url dipakai utuh termasuk query token.
+
+## v1.0 Alat Live Utuh
+- Multi-akun: sesi terpisah di folder `accounts/`, tambah/hapus/pilih akun, Login QR per akun. Sesi lama otomatis jadi `akun-utama`.
+- Config tersimpan `kebon-live.txt`: judul, resolusi, fps, bitrate, encoder QuickSync/libx264, audio silent/mic/desktop-loopback.
+- Capture: seluruh desktop, display/monitor pilihan, window pilihan, browser source URL lokal (dibuka di browser lalu window-nya ditangkap).
+- Statistik durasi + penonton/like, log, GO LIVE/STOP jelas.
+- Chat/gift feed penuh belum ada; statistik penonton/like dari room info. Chat/gift tetap dibaca server Kebon Duren.
