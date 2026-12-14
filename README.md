@@ -13,6 +13,7 @@ ThinkPad T480.
 
 **Dibuat oleh Moga** · [github.com/mochmaulana347](https://github.com/mochmaulana347)
 — ide, uji live di laptop kentang, dan rilis oleh Moga (mochmaulana347).
+Telegram **@wolfzix** · TikTok **@schvir**
 
 ## Fitur
 
@@ -159,6 +160,6 @@ otomatis oleh GitHub Actions setiap tag `v*`.
 
 ## Kredit
 
-Dibuat oleh **Moga** ([@mochmaulana347](https://github.com/mochmaulana347)).
+Dibuat oleh **Moga** ([@mochmaulana347](https://github.com/mochmaulana347)) · Telegram **@wolfzix** · TikTok **@schvir**.
 Terima kasih sudah mencoba — laporan bug dan hasil tes di laptopmu sangat
 membantu.

@@ -1024,7 +1024,7 @@ impl eframe::App for App {
                     .size(11.0).color(MUTED));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Dibuat oleh Moga · github.com/mochmaulana347").size(11.0).color(CYAN).strong());
-                ui.label(egui::RichText::new("Ide, uji live, dan rilis: Moga (mochmaulana347).")
+                ui.label(egui::RichText::new("Telegram @wolfzix · TikTok @schvir")
                 .size(11.0).color(MUTED));
             });
         });
