@@ -1,10 +1,10 @@
-# TikTok Studio Lite (Rust) v1.5.0 — versi simple
+# TikTok Studio Lite (Rust) v1.5.1 — versi simple
 
 Balik ke fondasi v0.6/v1.0 yang terbukti lancar live. Tanpa scene berlapis,
 tanpa preview, tanpa browser offscreen, tanpa mixer — itu sumber errornya.
 
 Yang ada: multi-akun login QR, judul, resolusi/fps/bitrate/encoder,
-capture display/window, **crop atas (px)** untuk menghilangkan bar browser,
+capture display/window, **crop atas/bawah/kiri/kanan (px) + tombol Preset Antrian** untuk membuang bar tab/address browser tanpa F11,
 audio silent/mic, auto-update dari GitHub Releases, kredit Moga
 (Telegram @wolfzix · TikTok @schvir). Bukan aplikasi resmi TikTok.
 

@@ -543,9 +543,14 @@ fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<Strin
     } else {
         a.extend(["-f".into(), "dshow".into(), "-i".into(), format!("audio={audio}")]);
     }
-    // Crop atas: potong N piksel dari atas sumber (hilangkan bar browser/tab).
-    let crop_top: i32 = get(cfg, "crop_top", "0").parse().unwrap_or(0).clamp(0, 600);
-    let crop = if crop_top > 0 { format!("crop=iw:ih-{crop_top}:0:{crop_top},") } else { String::new() };
+    // Crop 4 sisi (px): buang bar tab/address browser tanpa F11/fullscreen.
+    let ct: i32 = get(cfg, "crop_top", "0").parse().unwrap_or(0).clamp(0, 600);
+    let cb: i32 = get(cfg, "crop_bottom", "0").parse().unwrap_or(0).clamp(0, 600);
+    let cl: i32 = get(cfg, "crop_left", "0").parse().unwrap_or(0).clamp(0, 900);
+    let cr: i32 = get(cfg, "crop_right", "0").parse().unwrap_or(0).clamp(0, 900);
+    let crop = if ct + cb + cl + cr > 0 {
+        format!("crop=iw-{}:ih-{}:{cl}:{ct},", cl + cr, ct + cb)
+    } else { String::new() };
     let vf = format!("{crop}scale={ow}:{oh}:force_original_aspect_ratio=decrease,pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
     a.extend(["-vf".into(), vf, "-c:v".into(), encoder.clone(),
               "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
@@ -868,9 +873,26 @@ impl eframe::App for App {
             ui.horizontal(|ui|{ui.label("Judul:"); let mut v=get(&self.cfg,"title","");
                 if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("title".into(),v);}});
             combo(ui,"Capture:",&mut self.cfg,"capture",&[("desktop","Seluruh desktop"),("monitor","Display / monitor pilihan"),("window","Window pilihan")]);
-            { let mut ct: i32 = get(&self.cfg,"crop_top","0").parse().unwrap_or(0);
-              ui.horizontal(|ui|{ ui.label("Crop atas (px, hilangkan bar browser):");
-                if ui.add(egui::Slider::new(&mut ct, 0..=300)).changed(){ self.cfg.insert("crop_top".into(), ct.to_string()); } }); }
+            ui.strong("Crop tangkapan (px) - buang bar browser tanpa F11");
+            ui.horizontal(|ui|{
+                if ui.button("Preset Antrian (crop atas 120)").clicked(){
+                    self.cfg.insert("crop_top".into(),"120".into());
+                    self.cfg.insert("crop_bottom".into(),"0".into());
+                    self.cfg.insert("crop_left".into(),"0".into());
+                    self.cfg.insert("crop_right".into(),"0".into());
+                    self.save_cfg(); self.log.push("Preset Antrian: crop atas 120px. Geser slider kalau bar masih kelihatan/kepotong.".into());
+                }
+                if ui.button("Reset crop").clicked(){
+                    for k in ["crop_top","crop_bottom","crop_left","crop_right"] { self.cfg.insert(k.into(),"0".into()); }
+                    self.save_cfg();
+                }
+            });
+            for (key,label,max) in [("crop_top","Crop atas",300),("crop_bottom","Crop bawah",300),
+                                    ("crop_left","Crop kiri",600),("crop_right","Crop kanan",600)] {
+                let mut v: i32 = get(&self.cfg,key,"0").parse().unwrap_or(0);
+                ui.horizontal(|ui|{ ui.label(label);
+                    if ui.add(egui::Slider::new(&mut v, 0..=max)).changed(){ self.cfg.insert(key.into(), v.to_string()); } });
+            }
             if ui.button("Muat display / window / audio").clicked(){self.refresh_devices();}
             if self.cfg.get("capture").map(|s|s.as_str())==Some("monitor") {
                 let mons=self.monitors.clone();
@@ -981,7 +1003,13 @@ mod tests {
         let mut cfg = HashMap::new();
         cfg.insert("crop_top".into(), "90".into());
         let a = build_args(&cfg, "rtmp://x/live", "");
-        assert!(a.iter().any(|x| x.contains("crop=iw:ih-90:0:90")), "{a:?}");
+        assert!(a.iter().any(|x| x.contains("crop=iw-0:ih-90:0:90")), "{a:?}");
+        let mut cfg4 = HashMap::new();
+        for (k,v) in [("crop_top","120"),("crop_bottom","10"),("crop_left","20"),("crop_right","30")] {
+            cfg4.insert(k.into(), v.into());
+        }
+        let a4 = build_args(&cfg4, "rtmp://x/live", "");
+        assert!(a4.iter().any(|x| x.contains("crop=iw-50:ih-130:20:120")), "{a4:?}");
         let a0 = build_args(&HashMap::new(), "rtmp://x/live", "");
         assert!(!a0.iter().any(|x| x.contains("crop=")));
     }
