@@ -34,3 +34,23 @@ fps=30
 4. Encoder QuickSync gagal → otomatis fallback libx264 veryfast.
 
 Stream key jangan dibagikan ke siapa pun, termasuk chat.
+
+## Reverse total (v0.2.0, eksperimen, risiko akun sendiri)
+
+Port parameter bridge tiktok-studio-lite ke Rust murni, tanpa Electron/
+MediaSDK: QR login passport, cookie jar lokal, create_info + createRoom
+persis form bridge, ping anchor, push RTMP ffmpeg QuickSync.
+
+```
+kebon-live-rust.exe qr      # scan QR TikTok, sesi tersimpan lokal
+kebon-live-rust.exe whoami  # cek akun
+kebon-live-rust.exe create  # tes buat room, lihat push_url/status
+kebon-live-rust.exe live    # buat room + langsung push jendela Kebon
+```
+
+Tembok yang diuji: bridge asli menandatangani request lewat
+electron.ttnet + metaSecOV native binary resmi. Prototipe ini mengirim
+request polos via curl.exe. Kalau server menolak signed-request,
+`create` berhenti dengan status_code/message sebagai bukti — di titik
+itu reverse total mentok tanpa binary resmi. `kebon-session.txt` berisi
+cookie login: jangan dibagikan, hapus untuk logout.
