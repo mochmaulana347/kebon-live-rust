@@ -96,10 +96,20 @@ Di panel kiri **SOURCE / SCENE**:
 Klik **↻ Muat display / window / audio** dulu supaya daftar display,
 window, dan device audio terisi, lalu pilih dari dropdown.
 
-Catatan browser source: URL dibuka di browser default, lalu window-nya
-ditangkap. Pastikan judul window mengandung teks di kolom **Judul window**
-(default `Kebon`). Berbeda dengan LIVE Studio resmi yang memblokir URL
-`http://` lokal, cara ini tetap menampilkan browser source lokal di stream.
+Catatan browser source (v1.4.0): halaman dirender **offscreen di dalam
+aplikasi** seperti Browser Source OBS — browser kamu tidak dibuka dan
+tidak ada window yang muncul. Syaratnya Edge/Chrome/Brave terpasang
+(Edge bawaan Windows cukup). URL `http://` lokal seperti Kebon Duren
+tetap tampil, berbeda dengan LIVE Studio resmi yang memblokirnya.
+
+### Canvas interaktif & transform (v1.4.0)
+
+Preview tengah adalah canvas: **klik** source untuk memilih, **seret**
+untuk pindah (snap ke tengah/tepi), **seret sudut kanan-bawah** untuk
+resize, panah keyboard geser 1% (Shift = 5%). Di panel kanan ada
+transform lengkap: posisi/ukuran %, kunci rasio, mode isi kotak
+**Fill/Fit/Stretch**, **crop** tiap sisi sumber, dan **opacity**.
+Source **Area Layar** menangkap rect piksel pilihan di desktop saja.
 
 Preview scene di tengah memperbarui diri tiap ±1,5 detik saat tidak live,
 dan mati otomatis saat live supaya tidak makan CPU. Bisa dimatikan lewat
@@ -176,6 +186,14 @@ cargo build --release
 
 Hasilnya `target/release/tiktok-studio-lite.exe`. Rilis resmi dibangun
 otomatis oleh GitHub Actions setiap tag `v*`.
+
+## Auto-update (v1.4.0)
+
+Saat dibuka aplikasi mengecek GitHub Releases. Kalau ada versi baru,
+tombol hijau **Update ke x.y.z** muncul di atas: klik, exe baru diunduh,
+mengganti exe lama, dan aplikasi restart sendiri — tidak perlu download
+manual lagi. Cek manual ada di panel kanan bagian **TENTANG**. Update
+ditunda otomatis kalau sedang live.
 
 ## Kredit
 

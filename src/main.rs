@@ -18,6 +18,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use eframe::egui;
 
+mod browser;
+mod update;
+
 fn exe_dir() -> PathBuf {
     std::env::current_exe().ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -515,8 +518,14 @@ fn ping_anchor(room: &str, stream: &str, status: &str, log: &dyn Fn(String)) {
 #[derive(Clone)]
 struct Source {
     kind: String, name: String, visible: bool,
-    x: i32, y: i32, w: i32, h: i32, // persen canvas
+    x: i32, y: i32, w: i32, h: i32, // persen canvas (boleh negatif / >100)
     text: String, path: String, window: String, url: String, device: String,
+    // Transform ala OBS: crop tiap sisi (% dari frame sumber), mode isi
+    // kotak (fit/fill/stretch), opacity, kunci rasio saat resize.
+    crop_l: i32, crop_t: i32, crop_r: i32, crop_b: i32,
+    fit: String, opacity: i32, lock_aspect: bool,
+    // Area capture di layar (kind "area"): rect piksel di desktop.
+    cap_x: i32, cap_y: i32, cap_w: i32, cap_h: i32,
 }
 impl Source {
     fn new(kind: &str) -> Self {
@@ -524,11 +533,15 @@ impl Source {
             "desktop" => "Display Capture", "monitor" => "Display Pilihan",
             "window" => "Window Capture", "url" => "Browser Source",
             "image" => "Gambar", "text" => "Teks", "camera" => "Kamera",
+            "area" => "Area Layar",
             _ => "Source",
         }.to_string();
         Self { kind: kind.into(), name, visible: true, x: 0, y: 0, w: 100, h: 100,
             text: "Teks live".into(), path: String::new(), window: String::new(),
-            url: "http://127.0.0.1:8770".into(), device: String::new() }
+            url: "http://127.0.0.1:8770".into(), device: String::new(),
+            crop_l: 0, crop_t: 0, crop_r: 0, crop_b: 0,
+            fit: "fill".into(), opacity: 100, lock_aspect: false,
+            cap_x: 0, cap_y: 0, cap_w: 1280, cap_h: 720 }
     }
 }
 #[derive(Clone)]
@@ -550,10 +563,12 @@ fn save_scenes(scenes: &[Scene], active: usize) {
     for sc in scenes {
         t.push_str(&format!("SCENE|{}\n", clean_field(&sc.name)));
         for s in &sc.sources {
-            t.push_str(&format!("SRC|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            t.push_str(&format!("SRC|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 s.kind, clean_field(&s.name), if s.visible {1} else {0},
                 s.x, s.y, s.w, s.h, clean_field(&s.text), clean_field(&s.path),
-                clean_field(&s.window), clean_field(&s.url), clean_field(&s.device)));
+                clean_field(&s.window), clean_field(&s.url), clean_field(&s.device),
+                s.crop_l, s.crop_t, s.crop_r, s.crop_b, s.fit, s.opacity,
+                if s.lock_aspect {1} else {0}, s.cap_x, s.cap_y, s.cap_w, s.cap_h));
         }
     }
     let _ = std::fs::write(exe_dir().join("scenes.txt"), t);
@@ -575,6 +590,12 @@ fn load_scenes() -> (Vec<Scene>, usize) {
                             x: num(4,0), y: num(5,0), w: num(6,100), h: num(7,100),
                             text: f[8].into(), path: f[9].into(), window: f[10].into(),
                             url: f[11].into(), device: f[12].into(),
+                            crop_l: num(13,0), crop_t: num(14,0),
+                            crop_r: num(15,0), crop_b: num(16,0),
+                            fit: f.get(17).filter(|v| !v.is_empty()).unwrap_or(&"fill").to_string(),
+                            opacity: num(18,100), lock_aspect: f.get(19) == Some(&"1"),
+                            cap_x: num(20,0), cap_y: num(21,0),
+                            cap_w: num(22,1280), cap_h: num(23,720),
                         });
                     }
                 }
@@ -616,10 +637,10 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
     let mut input_idx = 1usize;
     for (si, s) in scene.sources.iter().enumerate() {
         if !s.visible { continue; }
-        let sw = (ow * s.w.clamp(5,100) / 100).max(16);
-        let sh = (oh * s.h.clamp(5,100) / 100).max(16);
-        let sx = ow * s.x.clamp(0,95) / 100;
-        let sy = oh * s.y.clamp(0,95) / 100;
+        let sw = (ow * s.w.clamp(5,200) / 100).max(16);
+        let sh = (oh * s.h.clamp(5,200) / 100).max(16);
+        let sx = ow * s.x.clamp(-50,100) / 100;
+        let sy = oh * s.y.clamp(-50,100) / 100;
         if s.kind == "text" {
             let fs = (oh / 28).max(14);
             filters.push(format!(
@@ -653,7 +674,7 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
                 }
                 a.extend(["-i".into(), "desktop".into()]);
             }
-            "window" | "url" => {
+            "window" => {
                 a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
                           "-draw_mouse".into(), "0".into(), "-i".into(),
                           // gdigrab title= butuh judul PERSIS. Kosong = gagal
@@ -661,13 +682,52 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
                           if s.window.trim().is_empty() { "title=__WINDOW_BELUM_DIPILIH__".into() }
                           else { format!("title={}", s.window) }]);
             }
+            "url" => {
+                // Browser source OFFSCREEN ala OBS: halaman dirender browser
+                // headless tersembunyi (CDP screencast), frame masuk lewat
+                // MJPEG lokal yang disiapkan resolve/preview di s.path.
+                // Browser user TIDAK dibuka. Belum siap = placeholder gelap.
+                if s.path.starts_with("http://127.0.0.1") {
+                    a.extend(["-f".into(), "mjpeg".into(), "-framerate".into(), fps.clone(),
+                              "-i".into(), s.path.clone()]);
+                } else {
+                    a.extend(["-f".into(), "lavfi".into(), "-i".into(),
+                              format!("color=c=0x1a1a20:s={sw}x{sh}:r={fps}")]);
+                }
+            }
+            "area" => {
+                // Tangkap rect piksel pilihan di desktop (offset+ukuran).
+                a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
+                          "-draw_mouse".into(), "0".into(),
+                          "-offset_x".into(), s.cap_x.to_string(),
+                          "-offset_y".into(), s.cap_y.to_string(),
+                          "-video_size".into(),
+                          format!("{}x{}", s.cap_w.clamp(16, 7680), s.cap_h.clamp(16, 4320)),
+                          "-i".into(), "desktop".into()]);
+            }
             _ => {
                 a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
                           "-draw_mouse".into(), "0".into(), "-i".into(), "desktop".into()]);
             }
         }
+        // Crop sisi (% frame sumber) -> isi kotak fit/fill/stretch -> opacity.
+        let cl = s.crop_l.clamp(0, 45) as f32 / 100.0;
+        let ct = s.crop_t.clamp(0, 45) as f32 / 100.0;
+        let cw_f = (1.0 - cl - s.crop_r.clamp(0, 45) as f32 / 100.0).max(0.05);
+        let ch_f = (1.0 - ct - s.crop_b.clamp(0, 45) as f32 / 100.0).max(0.05);
+        let crop = if cl > 0.0 || ct > 0.0 || cw_f < 1.0 || ch_f < 1.0 {
+            format!("crop=iw*{cw_f:.3}:ih*{ch_f:.3}:iw*{cl:.3}:ih*{ct:.3},")
+        } else { String::new() };
+        let fill = match s.fit.as_str() {
+            "stretch" => format!("scale={sw}:{sh}"),
+            "fit" => format!("scale={sw}:{sh}:force_original_aspect_ratio=decrease,format=rgba,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"),
+            _ => format!("scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh}"),
+        };
+        let alpha = if s.opacity.clamp(10, 100) < 100 {
+            format!(",format=rgba,colorchannelmixer=aa={:.2}", s.opacity.clamp(10, 100) as f32 / 100.0)
+        } else { String::new() };
         filters.push(format!(
-            "[{input_idx}:v]scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[ov{si}]"));
+            "[{input_idx}:v]{crop}{fill},setsar=1,fps={fps}{alpha}[ov{si}]"));
         filters.push(format!("[{base}][ov{si}]overlay={sx}:{sy}[base{}]", si + 1));
         base = format!("base{}", si + 1);
         input_idx += 1;
@@ -875,40 +935,36 @@ fn match_window_title<'a>(windows: &'a [String], keyword: &str) -> Option<&'a St
         .min_by_key(|w| w.len())
 }
 
+// Siapkan browser source offscreen: halaman dirender headless tersembunyi
+// (Edge/Chrome/Brave yang sudah terpasang), frame dialirkan MJPEG lokal.
+// Browser user tidak dibuka, tidak ada window yang muncul.
+fn prepare_browser_sources(scene: &mut Scene, cfg: &HashMap<String, String>) -> Result<(), String> {
+    let cw: u32 = get(cfg, "width", "720").parse().unwrap_or(720);
+    let ch: u32 = get(cfg, "height", "1280").parse().unwrap_or(1280);
+    let fps: u32 = get(cfg, "fps", "30").parse().unwrap_or(30);
+    for src in scene.sources.iter_mut().filter(|x| x.visible && x.kind == "url") {
+        if src.url.trim().is_empty() {
+            return Err(format!("Source '{}': URL browser masih kosong.", src.name));
+        }
+        // Viewport mengikuti kotak source di canvas (min 320px).
+        let vw = ((cw as i32 * src.w.clamp(5, 200) / 100).max(320)) as u32;
+        let vh = ((ch as i32 * src.h.clamp(5, 200) / 100).max(320)) as u32;
+        src.path = browser::ensure_browser_source(src.url.trim(), vw, vh, fps)
+            .map_err(|e| format!("Source '{}': {e}", src.name))?;
+    }
+    Ok(())
+}
+
 // Preflight sebelum room dibuat: pastikan tiap source benar-benar bisa
 // ditangkap. Gagal = GO LIVE batal SEBELUM room dibuat, tidak ada fallback
-// full layar. Browser source: buka URL bila window belum ada, lalu kunci
-// judul persisnya.
-fn resolve_scene_sources(mut scene: Scene, log: &dyn Fn(String)) -> Result<Scene, String> {
-    let mut windows = enumerate_windows();
+// full layar.
+fn resolve_scene_sources(mut scene: Scene, cfg: &HashMap<String, String>, log: &dyn Fn(String)) -> Result<Scene, String> {
+    let windows = enumerate_windows();
+    prepare_browser_sources(&mut scene, cfg)?;
     for src in scene.sources.iter_mut().filter(|x| x.visible) {
         match src.kind.as_str() {
             "url" => {
-                if src.url.trim().is_empty() {
-                    return Err(format!("Source '{}': URL browser masih kosong.", src.name));
-                }
-                let keyword = if !src.window.trim().is_empty() { src.window.clone() }
-                    else if src.url.contains("8770") { "Kebon".to_string() }
-                    else { src.url.split('/').nth(2).unwrap_or("").to_string() };
-                if match_window_title(&windows, &keyword).is_none() {
-                    log(format!("Membuka browser source {} ...", src.url));
-                    #[cfg(windows)]
-                    { let _ = Command::new("cmd").args(["/C", "start", "", &src.url]).spawn(); }
-                    for _ in 0..10 {
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        windows = enumerate_windows();
-                        if match_window_title(&windows, &keyword).is_some() { break; }
-                    }
-                }
-                match match_window_title(&windows, &keyword) {
-                    Some(title) => {
-                        log(format!("Browser source terkunci ke window: {title}"));
-                        src.window = title.clone();
-                    }
-                    None => return Err(format!(
-                        "Source '{}': window browser untuk {} tidak ketemu (cari kata '{}'). Buka URL itu di browser, jangan minimize, lalu GO LIVE lagi.",
-                        src.name, src.url, keyword)),
-                }
+                log(format!("Browser source offscreen siap: {}", src.url));
             }
             "window" => {
                 if src.window.trim().is_empty() {
@@ -957,14 +1013,19 @@ enum Msg {
     Preview(egui::ColorImage),
     PreviewError(String),
     Devices { windows: Vec<String>, monitors: Vec<String>, audio: Vec<String>, video: Vec<String> },
+    UpdateChecked(Result<Option<update::UpdateInfo>, String>),
 }
 
-const BG: egui::Color32 = egui::Color32::from_rgb(22, 24, 35);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(30, 32, 45);
-const PANEL2: egui::Color32 = egui::Color32::from_rgb(42, 45, 62);
+// Palet netral studio: abu gelap berlapis, border tegas, aksen pink hanya
+// untuk GO LIVE / live, cyan sangat hemat. Solid, tanpa glow/gradient.
+const BG: egui::Color32 = egui::Color32::from_rgb(16, 16, 20);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(24, 24, 30);
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(34, 34, 42);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(48, 48, 58);
 const PINK: egui::Color32 = egui::Color32::from_rgb(254, 44, 85);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(37, 244, 238);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(175, 180, 195);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(238, 238, 242);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(154, 154, 166);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(32, 199, 120);
 
 struct App {
@@ -977,6 +1038,10 @@ struct App {
     scenes: Vec<Scene>, active_scene: usize, sel_source: usize, video_devices: Vec<String>,
     preview_busy: Arc<AtomicBool>, last_preview: std::time::Instant,
     devices_loading: bool, show_log: bool,
+    // Drag di canvas: (index source, mode 0=pindah 1=resize, pointer awal %,
+    // x,y,w,h awal)
+    drag: Option<(usize, u8, egui::Vec2, i32, i32, i32, i32)>,
+    update_info: Option<update::UpdateInfo>, update_checking: bool,
 }
 
 impl App {
@@ -1005,9 +1070,41 @@ impl App {
             scenes, active_scene, sel_source: 0,
             video_devices: Vec::new(), preview_busy: Arc::new(AtomicBool::new(false)),
             last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10),
-            devices_loading: false, show_log: true };
+            devices_loading: false, show_log: true, drag: None, update_info: None, update_checking: false };
         app.refresh_devices();
+        update::cleanup_old();
+        app.check_update();
         app
+    }
+    fn check_update(&mut self) {
+        if self.update_checking { return; }
+        self.update_checking = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateChecked(update::check_update()));
+        });
+    }
+    fn do_update(&mut self) {
+        let Some(info) = self.update_info.clone() else { return };
+        if self.busy {
+            self.log.push("Update ditunda: selesaikan live dulu, baru update.".into());
+            return;
+        }
+        self.busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let log = Self::logger(tx.clone());
+            match update::download_and_restart(&info, &log) {
+                Ok(()) => {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    log(format!("Update gagal: {e}"));
+                    let _ = tx.send(Msg::Busy(false));
+                }
+            }
+        });
     }
     fn logger(tx: Sender<Msg>) -> impl Fn(String) { move |s| { let _ = tx.send(Msg::Log(s)); } }
     fn save_cfg(&self) { save_config(&self.cfg); }
@@ -1084,7 +1181,7 @@ impl App {
         self.log.push("Menyiapkan source (preflight)...".into());
         std::thread::spawn(move || {
             let log = Self::logger(tx.clone());
-            let scene = match resolve_scene_sources(scene, &log) {
+            let scene = match resolve_scene_sources(scene, &cfg, &log) {
                 Ok(s) => s,
                 Err(e) => {
                     log(format!("GO LIVE batal: {e}"));
@@ -1154,9 +1251,15 @@ impl App {
         self.last_preview = std::time::Instant::now();
         self.preview_busy.store(true, Ordering::SeqCst);
         let cfg = self.cfg.clone(); let tx = self.tx.clone(); let busy = self.preview_busy.clone();
-        let scene = self.scenes[self.active_scene].clone();
+        let mut scene = self.scenes[self.active_scene].clone();
         let (pw, ph) = self.preview_size();
         std::thread::spawn(move || {
+            // Browser source dirender offscreen juga untuk preview.
+            if let Err(e) = prepare_browser_sources(&mut scene, &cfg) {
+                let _ = tx.send(Msg::PreviewError(e));
+                busy.store(false, Ordering::SeqCst);
+                return;
+            }
             let a = build_args_scene(&cfg, &scene, "", true);
             let mut cmd = Command::new(find_ffmpeg());
             cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::piped());
@@ -1182,14 +1285,17 @@ impl App {
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(title).strong().color(CYAN).size(14.0));
-    ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(14.0);
+    ui.label(egui::RichText::new(title).strong().color(MUTED).size(11.0));
+    ui.add_space(2.0);
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), ui.cursor().top(), egui::Stroke::new(1.0_f32, BORDER));
+    ui.add_space(8.0);
 }
 fn big_button(ui: &mut egui::Ui, text: &str, fill: egui::Color32) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).strong().size(15.0))
-        .fill(fill).min_size(egui::vec2(ui.available_width(), 42.0)))
+    ui.add(egui::Button::new(egui::RichText::new(text).strong().size(14.0))
+        .fill(fill).stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .rounding(6.0).min_size(egui::vec2(ui.available_width(), 40.0)))
 }
 fn combo(ui: &mut egui::Ui, label: &str, cfg: &mut HashMap<String, String>, key: &str, opts: &[(&str, &str)]) {
     ui.label(egui::RichText::new(label).color(MUTED).size(13.0));
@@ -1207,7 +1313,7 @@ fn kind_label(kind: &str) -> &'static str {
     match kind {
         "desktop" => "Seluruh Layar", "monitor" => "Display Pilihan",
         "window" => "Window", "url" => "Browser", "image" => "Gambar",
-        "text" => "Teks", "camera" => "Kamera", _ => "Source",
+        "text" => "Teks", "camera" => "Kamera", "area" => "Area Layar", _ => "Source",
     }
 }
 
@@ -1226,6 +1332,17 @@ impl eframe::App for App {
                 if self.preview_error != e {
                     self.log.push(format!("Preview gagal: {e}"));
                     self.preview_error = e;
+                }
+            }
+            Msg::UpdateChecked(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        self.log.push(format!("Versi baru {} tersedia. Klik tombol Update di atas.", info.version));
+                        self.update_info = Some(info);
+                    }
+                    Ok(None) => self.log.push(format!("Sudah versi terbaru ({}).", update::current_version())),
+                    Err(e) => self.log.push(format!("Cek update gagal: {e}")),
                 }
             }
             Msg::Devices { windows, monitors, audio, video } => {
@@ -1252,30 +1369,49 @@ impl eframe::App for App {
 
         let mut style = (*ctx.style()).clone();
         style.visuals.panel_fill = BG;
-        style.visuals.window_fill = BG;
-        style.visuals.override_text_color = Some(egui::Color32::WHITE);
+        style.visuals.window_fill = PANEL;
+        style.visuals.override_text_color = Some(TEXT);
         style.visuals.widgets.inactive.bg_fill = PANEL2;
-        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(56, 60, 78);
-        style.visuals.selection.bg_fill = PINK;
-        style.visuals.extreme_bg_color = egui::Color32::from_rgb(14, 15, 24);
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+        style.visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 44, 54);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(74, 74, 88));
+        style.visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(52, 52, 64);
+        style.visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(58, 58, 72);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, CYAN);
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(12, 12, 16);
+        style.visuals.faint_bg_color = PANEL;
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.slider_width = 150.0;
         use egui::{FontFamily, FontId, TextStyle};
-        style.text_styles.insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Button, FontId::new(15.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
         style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
         ctx.set_style(style);
 
         let live = self.live_pid.lock().unwrap().is_some();
         let validation = self.validate();
 
-        egui::TopBottomPanel::top("header").exact_height(66.0)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(12.0)).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        egui::TopBottomPanel::top("header").exact_height(58.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(16.0, 9.0))
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))).show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                // Logo blok solid pink/cyan ala TikTok, tanpa glow.
+                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(2.0, 4.0), egui::vec2(20.0, 20.0)), 5.0, CYAN);
+                p.rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(8.0, 4.0), egui::vec2(20.0, 20.0)), 5.0, PINK);
+                p.text(r.center() + egui::vec2(3.0, 0.0), egui::Align2::CENTER_CENTER, "T",
+                    egui::FontId::proportional(17.0), egui::Color32::WHITE);
+                ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("TikTok Studio Lite").size(19.0).strong());
-                    ui.label(egui::RichText::new("versi Rust - bukan aplikasi resmi TikTok").size(11.0).color(MUTED));
+                    ui.label(egui::RichText::new("TikTok Studio Lite").size(17.0).strong());
+                    ui.label(egui::RichText::new("RUST  ·  BUKAN APLIKASI RESMI TIKTOK").size(10.0).color(MUTED));
                 });
                 ui.add_space(24.0);
                 if let Some(t) = self.live_since {
@@ -1287,6 +1423,14 @@ impl eframe::App for App {
                 }
                 if !self.stats.is_empty() { ui.label(egui::RichText::new(&self.stats).color(CYAN).size(14.0)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(info) = self.update_info.clone() {
+                        let b = egui::Button::new(egui::RichText::new(format!("Update ke {}", info.version)).strong().size(14.0))
+                            .fill(GREEN).min_size(egui::vec2(150.0, 44.0));
+                        if ui.add(b).on_hover_text("Unduh versi baru, ganti exe, restart otomatis").clicked() {
+                            self.do_update();
+                        }
+                        ui.add_space(8.0);
+                    }
                     if live || self.busy {
                         let stop = egui::Button::new(egui::RichText::new("Akhiri Live").strong().size(16.0))
                             .fill(egui::Color32::from_rgb(70, 74, 90)).min_size(egui::vec2(160.0, 44.0));
@@ -1315,14 +1459,14 @@ impl eframe::App for App {
             });
         }
 
-        egui::SidePanel::left("kiri").exact_width(310.0)
-            .frame(egui::Frame::none().fill(BG).inner_margin(12.0)).show(ctx, |ui| {
+        egui::SidePanel::left("kiri").exact_width(292.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(14.0).stroke(egui::Stroke::new(1.0_f32, BORDER))).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("kiriscroll").show(ui, |ui| {
-            section(ui, "1. AKUN");
+            section(ui, "AKUN");
             let accs = self.accounts.clone();
             let cur = get(&self.cfg, "account", "akun-utama");
             for a in &accs {
-                let fill = if *a == cur { PINK } else { PANEL2 };
+                let fill = if *a == cur { egui::Color32::from_rgb(58,58,72) } else { PANEL2 };
                 if ui.add(egui::Button::new(format!("Akun: {a}")).fill(fill)
                     .min_size(egui::vec2(ui.available_width(), 38.0))).clicked() && *a != cur {
                     self.switch_account(a.clone());
@@ -1354,10 +1498,10 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new("Scan QR ini pakai aplikasi TikTok.").color(CYAN));
             }
 
-            section(ui, "2. SCENE");
+            section(ui, "SCENE");
             let scene_names: Vec<String> = self.scenes.iter().map(|s| s.name.clone()).collect();
             for (i, name) in scene_names.iter().enumerate() {
-                let fill = if i == self.active_scene { egui::Color32::from_rgb(20, 90, 100) } else { PANEL2 };
+                let fill = if i == self.active_scene { egui::Color32::from_rgb(58,58,72) } else { PANEL2 };
                 if ui.add(egui::Button::new(name.clone()).fill(fill)
                     .min_size(egui::vec2(ui.available_width(), 38.0))).clicked() {
                     self.active_scene = i; self.sel_source = 0;
@@ -1386,7 +1530,7 @@ impl eframe::App for App {
                 ui.add(egui::TextEdit::singleline(&mut sc.name).desired_width(ui.available_width()));
             }
 
-            section(ui, "3. SOURCE (yang ditangkap)");
+            section(ui, "SOURCE");
             ui.label(egui::RichText::new("Klik source untuk atur di panel kanan. Urutan = tumpukan layer.")
                 .size(12.0).color(MUTED));
             let n_src = self.scenes[self.active_scene].sources.len();
@@ -1397,7 +1541,7 @@ impl eframe::App for App {
                     (s.name.clone(), s.kind.clone(), s.visible)
                 };
                 ui.horizontal(|ui| {
-                    let fill = if i == self.sel_source { PINK } else { PANEL2 };
+                    let fill = if i == self.sel_source { egui::Color32::from_rgb(58,58,72) } else { PANEL2 };
                     let label = format!("{} - {}", kind_label(&kind), name);
                     if ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).fill(fill)
                         .min_size(egui::vec2(136.0, 42.0))).clicked() {
@@ -1429,7 +1573,8 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("Tambah source:").color(MUTED).size(13.0));
             let adds = [("desktop", "Seluruh Layar"), ("monitor", "Display Pilihan"),
                         ("window", "Window"), ("url", "Browser URL"),
-                        ("image", "Gambar"), ("text", "Teks"), ("camera", "Kamera")];
+                        ("area", "Area Layar"), ("image", "Gambar"),
+                        ("text", "Teks"), ("camera", "Kamera")];
             for pair in adds.chunks(2) {
                 ui.horizontal(|ui| {
                     for (kind, label) in pair {
@@ -1457,12 +1602,12 @@ impl eframe::App for App {
             });
         });
 
-        egui::SidePanel::right("kanan").exact_width(340.0)
-            .frame(egui::Frame::none().fill(BG).inner_margin(12.0)).show(ctx, |ui| {
+        egui::SidePanel::right("kanan").exact_width(324.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(14.0).stroke(egui::Stroke::new(1.0_f32, BORDER))).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("kananscroll").show(ui, |ui| {
             let n_src = self.scenes[self.active_scene].sources.len();
             if n_src > 0 {
-                section(ui, "PROPERTI SOURCE TERPILIH");
+                section(ui, "PROPERTI SOURCE");
                 let wins = self.windows.clone();
                 let mons = self.monitors.clone();
                 let vdevs = self.video_devices.clone();
@@ -1493,11 +1638,18 @@ impl eframe::App for App {
                             });
                     }
                     "url" => {
-                        ui.label(egui::RichText::new("URL yang dibuka di browser:").color(MUTED).size(13.0));
+                        ui.label(egui::RichText::new("URL halaman:").color(MUTED).size(13.0));
                         ui.add(egui::TextEdit::singleline(&mut src.url).desired_width(ui.available_width()));
-                        ui.label(egui::RichText::new("Kata kunci judul window (kosong = otomatis):").color(MUTED).size(13.0));
-                        ui.add(egui::TextEdit::singleline(&mut src.window).desired_width(ui.available_width()));
-                        ui.label(egui::RichText::new("Saat GO LIVE, URL dibuka lalu window-nya dikunci persis. Yang ditangkap window itu saja, bukan seluruh layar.")
+                        ui.label(egui::RichText::new("Dirender offscreen di dalam aplikasi (headless), seperti Browser Source OBS. Browser kamu tidak dibuka dan tidak ada window yang muncul. Butuh Edge/Chrome/Brave terpasang.")
+                            .size(13.0).color(MUTED));
+                    }
+                    "area" => {
+                        ui.label(egui::RichText::new("Rect area di layar (piksel):").color(MUTED).size(13.0));
+                        ui.add(egui::Slider::new(&mut src.cap_x, 0..=3840).text("X layar"));
+                        ui.add(egui::Slider::new(&mut src.cap_y, 0..=2160).text("Y layar"));
+                        ui.add(egui::Slider::new(&mut src.cap_w, 16..=3840).text("Lebar px"));
+                        ui.add(egui::Slider::new(&mut src.cap_h, 16..=2160).text("Tinggi px"));
+                        ui.label(egui::RichText::new("Hanya rect ini yang ditangkap, bukan seluruh layar. Geser/ubah ukurannya di canvas preview juga bisa.")
                             .size(13.0).color(MUTED));
                     }
                     "monitor" => {
@@ -1545,14 +1697,46 @@ impl eframe::App for App {
                     _ => {}
                 }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Posisi & ukuran di canvas (%):").color(MUTED).size(13.0));
-                ui.add(egui::Slider::new(&mut src.x, 0..=95).text("X kiri"));
-                ui.add(egui::Slider::new(&mut src.y, 0..=95).text("Y atas"));
-                ui.add(egui::Slider::new(&mut src.w, 5..=100).text("Lebar"));
-                ui.add(egui::Slider::new(&mut src.h, 5..=100).text("Tinggi"));
-                if ui.button("Penuhi Canvas (0,0,100,100)").clicked() {
-                    src.x = 0; src.y = 0; src.w = 100; src.h = 100;
-                }
+                ui.label(egui::RichText::new("TRANSFORM — atau seret langsung di preview").color(MUTED).size(11.0).strong());
+                ui.label(egui::RichText::new("Klik source di canvas, seret untuk pindah, seret sudut untuk resize. Panah keyboard = geser 1%.")
+                    .size(12.0).color(MUTED));
+                ui.add(egui::Slider::new(&mut src.x, -50..=100).text("X %"));
+                ui.add(egui::Slider::new(&mut src.y, -50..=100).text("Y %"));
+                ui.add(egui::Slider::new(&mut src.w, 5..=200).text("Lebar %"));
+                ui.add(egui::Slider::new(&mut src.h, 5..=200).text("Tinggi %"));
+                ui.checkbox(&mut src.lock_aspect, "Kunci rasio saat resize");
+                ui.horizontal(|ui| {
+                    if ui.button("Penuhi Canvas").clicked() { src.x = 0; src.y = 0; src.w = 100; src.h = 100; }
+                    if ui.button("Tengah").clicked() {
+                        src.x = (100 - src.w) / 2; src.y = (100 - src.h) / 2;
+                    }
+                    if ui.button("Reset").clicked() {
+                        src.x = 0; src.y = 0; src.w = 100; src.h = 100;
+                        src.crop_l = 0; src.crop_t = 0; src.crop_r = 0; src.crop_b = 0;
+                        src.opacity = 100;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("MODE ISI KOTAK").color(MUTED).size(11.0).strong());
+                ui.horizontal(|ui| {
+                    for (v, l) in [("fill", "Fill"), ("fit", "Fit"), ("stretch", "Stretch")] {
+                        let sel = src.fit == v;
+                        if ui.add(egui::Button::new(l)
+                            .fill(if sel { egui::Color32::from_rgb(58, 58, 72) } else { PANEL2 })
+                            .min_size(egui::vec2(88.0, 34.0))).clicked() {
+                            src.fit = v.to_string();
+                        }
+                    }
+                });
+                ui.label(egui::RichText::new("Fill = penuh, tepi terpotong. Fit = utuh, sisa transparan. Stretch = dipaksa pas.")
+                    .size(12.0).color(MUTED));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("CROP SUMBER (% tiap sisi)").color(MUTED).size(11.0).strong());
+                ui.add(egui::Slider::new(&mut src.crop_l, 0..=45).text("Kiri"));
+                ui.add(egui::Slider::new(&mut src.crop_t, 0..=45).text("Atas"));
+                ui.add(egui::Slider::new(&mut src.crop_r, 0..=45).text("Kanan"));
+                ui.add(egui::Slider::new(&mut src.crop_b, 0..=45).text("Bawah"));
+                ui.add(egui::Slider::new(&mut src.opacity, 10..=100).text("Opacity %"));
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new("Simpan Scene").min_size(egui::vec2(150.0, 40.0))).clicked() {
                         save_scenes(&self.scenes, self.active_scene);
@@ -1642,54 +1826,184 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.label(egui::RichText::new("Dibuat oleh Moga - github.com/mochmaulana347").size(12.0).color(CYAN).strong());
             ui.label(egui::RichText::new("Telegram @wolfzix - TikTok @schvir").size(12.0).color(MUTED));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("Versi {}", update::current_version())).size(12.0).color(MUTED));
+            let cek_label = if self.update_checking { "Mengecek update..." } else { "Cek Update" };
+            if big_button(ui, cek_label, PANEL2).clicked() { self.check_update(); }
+            if self.update_info.is_some() {
+                if big_button(ui, "Update Sekarang (restart otomatis)", GREEN).clicked() { self.do_update(); }
+            }
             });
         });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(10, 11, 18)).inner_margin(14.0)).show(ctx, |ui| {
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(12, 12, 16)).inner_margin(16.0)).show(ctx, |ui| {
             let avail = ui.available_size();
             let cw: f32 = get(&self.cfg, "width", "720").parse().unwrap_or(720.0);
             let ch: f32 = get(&self.cfg, "height", "1280").parse().unwrap_or(1280.0);
             let aspect = cw / ch.max(1.0);
-            let mut ph = (avail.y - 92.0).max(180.0);
+            let mut ph = (avail.y - 96.0).max(180.0);
             let mut pw = ph * aspect;
             if pw > avail.x - 8.0 { pw = avail.x - 8.0; ph = pw / aspect; }
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("PREVIEW - ini persis yang dikirim ke live")
-                    .color(MUTED).size(13.0).strong());
-                ui.add_space(6.0);
-                egui::Frame::none().fill(egui::Color32::BLACK).rounding(10.0)
-                    .stroke(egui::Stroke::new(2.0_f32, if live { PINK } else { PANEL2 })).show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(pw, ph));
-                    if let Some(tex) = &self.preview_tex {
-                        ui.image((tex.id(), egui::vec2(pw, ph)));
-                    } else {
-                        ui.allocate_ui(egui::vec2(pw, ph), |ui| {
-                            ui.centered_and_justified(|ui| {
-                                let msg = if !self.preview_on {
-                                    "Preview mati".to_string()
-                                } else if !self.preview_error.is_empty() {
-                                    format!("Preview belum bisa:\n{}", self.preview_error)
-                                } else {
-                                    "Memuat preview...\n(butuh ffmpeg.exe di sebelah exe)".to_string()
-                                };
-                                ui.label(egui::RichText::new(msg).color(MUTED).size(14.0));
-                            });
-                        });
-                    }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("CANVAS").color(MUTED).size(11.0).strong());
+                    ui.label(egui::RichText::new("seret source untuk pindah · sudut untuk resize · klik untuk pilih")
+                        .color(MUTED).size(12.0));
                 });
+                ui.add_space(6.0);
+                // Canvas interaktif ala OBS: preview komposit + kotak source
+                // yang bisa diklik, diseret, di-resize dari sudut.
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 4.0, egui::Color32::BLACK);
+                if let Some(tex) = &self.preview_tex {
+                    painter.image(tex.id(), rect, egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                } else {
+                    let msg = if !self.preview_on { "Preview mati".to_string() }
+                        else if !self.preview_error.is_empty() {
+                            format!("Preview belum bisa:\n{}", self.preview_error)
+                        } else { "Memuat preview...\n(butuh ffmpeg.exe di sebelah exe)".to_string() };
+                    // Bungkus manual supaya pesan panjang tidak keluar canvas.
+                    let max_chars = ((pw / 7.5) as usize).max(18);
+                    let mut wrapped = String::new();
+                    for part in msg.split('\n') {
+                        let mut line = String::new();
+                        for word in part.split(' ') {
+                            if line.len() + word.len() + 1 > max_chars && !line.is_empty() {
+                                wrapped.push_str(&line); wrapped.push('\n'); line.clear();
+                            }
+                            if !line.is_empty() { line.push(' '); }
+                            line.push_str(word);
+                        }
+                        wrapped.push_str(&line); wrapped.push('\n');
+                    }
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, wrapped.trim(),
+                        egui::FontId::proportional(14.0), MUTED);
+                }
+                // Garis tengah bantu snap.
+                let mid_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                painter.vline(rect.center().x, rect.y_range(), mid_stroke);
+                painter.hline(rect.x_range(), rect.center().y, mid_stroke);
+                let to_px = |x: i32, y: i32, w: i32, h: i32| egui::Rect::from_min_size(
+                    rect.min + egui::vec2(pw * x as f32 / 100.0, ph * y as f32 / 100.0),
+                    egui::vec2(pw * w as f32 / 100.0, ph * h as f32 / 100.0));
+                let pointer_pct = resp.interact_pointer_pos().map(|pos| egui::vec2(
+                    (pos.x - rect.min.x) / pw * 100.0, (pos.y - rect.min.y) / ph * 100.0));
+                // Mulai drag: sudut kanan-bawah source terpilih = resize,
+                // badan source teratas di titik klik = pindah + pilih.
+                if resp.drag_started() {
+                    if let Some(pp) = pointer_pct {
+                        let mut started = false;
+                        if self.sel_source < self.scenes[self.active_scene].sources.len() {
+                            let s = &self.scenes[self.active_scene].sources[self.sel_source];
+                            let corner = egui::vec2((s.x + s.w) as f32, (s.y + s.h) as f32);
+                            if (pp - corner).length() < 6.0 {
+                                self.drag = Some((self.sel_source, 1, pp, s.x, s.y, s.w, s.h));
+                                started = true;
+                            }
+                        }
+                        if !started {
+                            let hit = self.scenes[self.active_scene].sources.iter().enumerate().rev()
+                                .find(|(_, s)| s.visible
+                                    && pp.x >= s.x as f32 && pp.x <= (s.x + s.w) as f32
+                                    && pp.y >= s.y as f32 && pp.y <= (s.y + s.h) as f32)
+                                .map(|(i, s)| (i, s.x, s.y, s.w, s.h));
+                            if let Some((i, x, y, w, h)) = hit {
+                                self.sel_source = i;
+                                self.drag = Some((i, 0, pp, x, y, w, h));
+                            }
+                        }
+                    }
+                }
+                if resp.dragged() {
+                    if let (Some((i, mode, start_pp, ox, oy, ow, oh)), Some(pp)) = (self.drag, pointer_pct) {
+                        let dx = (pp.x - start_pp.x).round() as i32;
+                        let dy = (pp.y - start_pp.y).round() as i32;
+                        if i < self.scenes[self.active_scene].sources.len() {
+                            let s = &mut self.scenes[self.active_scene].sources[i];
+                            if mode == 0 {
+                                s.x = (ox + dx).clamp(-50, 100);
+                                s.y = (oy + dy).clamp(-50, 100);
+                                // Snap ke tengah canvas / tepi.
+                                if (s.x + s.w / 2 - 50).abs() <= 2 { s.x = 50 - s.w / 2; }
+                                if (s.y + s.h / 2 - 50).abs() <= 2 { s.y = 50 - s.h / 2; }
+                                if s.x.abs() <= 2 { s.x = 0; }
+                                if s.y.abs() <= 2 { s.y = 0; }
+                            } else {
+                                s.w = (ow + dx).clamp(5, 200);
+                                s.h = if s.lock_aspect && ow > 0 {
+                                    (oh * s.w / ow).clamp(5, 200)
+                                } else { (oh + dy).clamp(5, 200) };
+                            }
+                        }
+                    }
+                }
+                if resp.drag_stopped() && self.drag.take().is_some() {
+                    save_scenes(&self.scenes, self.active_scene);
+                    self.preview_error.clear();
+                    self.last_preview = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                }
+                // Kotak tiap source + handle sudut yang terpilih.
+                for (i, s) in self.scenes[self.active_scene].sources.iter().enumerate() {
+                    if !s.visible { continue; }
+                    let r = to_px(s.x, s.y, s.w, s.h);
+                    let sel = i == self.sel_source;
+                    painter.rect_stroke(r, 2.0, egui::Stroke::new(
+                        if sel { 2.0_f32 } else { 1.0_f32 },
+                        if sel { CYAN } else { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90) }));
+                    let tag = format!("{}  {}x{}%", s.name, s.w, s.h);
+                    let tag_rect = egui::Rect::from_min_size(
+                        egui::pos2(r.min.x, (r.min.y - 20.0).max(rect.min.y)),
+                        egui::vec2((tag.len() as f32 * 7.0 + 12.0).min(pw), 18.0));
+                    painter.rect_filled(tag_rect, 3.0,
+                        if sel { egui::Color32::from_rgb(14, 80, 86) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 170) });
+                    painter.text(tag_rect.min + egui::vec2(6.0, 9.0), egui::Align2::LEFT_CENTER,
+                        tag, egui::FontId::proportional(11.0), egui::Color32::WHITE);
+                    if sel {
+                        for c in [r.min, egui::pos2(r.max.x, r.min.y),
+                                  egui::pos2(r.min.x, r.max.y), r.max] {
+                            painter.rect_filled(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+                                2.0, CYAN);
+                            painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+                                2.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+                        }
+                    }
+                }
+                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32,
+                    if live { PINK } else { BORDER }));
+                // Panah keyboard geser source terpilih 1% (Shift = 5%).
+                if !ctx.wants_keyboard_input() {
+                    let step = if ctx.input(|i| i.modifiers.shift) { 5 } else { 1 };
+                    let (mut mx, mut my) = (0, 0);
+                    ctx.input(|i| {
+                        if i.key_pressed(egui::Key::ArrowLeft) { mx -= step; }
+                        if i.key_pressed(egui::Key::ArrowRight) { mx += step; }
+                        if i.key_pressed(egui::Key::ArrowUp) { my -= step; }
+                        if i.key_pressed(egui::Key::ArrowDown) { my += step; }
+                    });
+                    if (mx, my) != (0, 0)
+                        && self.sel_source < self.scenes[self.active_scene].sources.len() {
+                        let s = &mut self.scenes[self.active_scene].sources[self.sel_source];
+                        s.x = (s.x + mx).clamp(-50, 100);
+                        s.y = (s.y + my).clamp(-50, 100);
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
+                }
                 ui.add_space(8.0);
                 if !self.preview_error.is_empty() && self.preview_tex.is_some() {
                     ui.label(egui::RichText::new(format!("Preview terakhir gagal: {}", self.preview_error))
                         .color(PINK).size(13.0));
                 }
                 let cap = self.scenes[self.active_scene].name.clone();
-                ui.label(egui::RichText::new(format!("Scene: {cap} ({} source tampil) - {}x{} - {} fps - {} - {}",
+                ui.label(egui::RichText::new(format!("{}  ·  {} source  ·  {}x{}  ·  {} fps  ·  {}  ·  {}",
+                    cap,
                     self.scenes[self.active_scene].sources.iter().filter(|x| x.visible).count(),
                     get(&self.cfg, "width", "720"), get(&self.cfg, "height", "1280"),
                     get(&self.cfg, "fps", "30"), get(&self.cfg, "bitrate", "2500k"),
                     if get(&self.cfg, "encoder", "h264_qsv") == "h264_qsv" { "QuickSync" } else { "libx264" }))
-                    .color(MUTED).size(13.0));
+                    .color(MUTED).size(12.0));
             });
         });
     }
@@ -1814,6 +2128,39 @@ mod tests {
             assert_eq!(sc.sources.len(), 1);
             assert_eq!(sc.sources[0].kind, "window", "fallback desktop bocor");
         }
+    }
+    #[test]
+    fn browser_source_offscreen_mjpeg() {
+        let cfg = HashMap::new();
+        let mut u = Source::new("url");
+        u.url = "http://127.0.0.1:8770".into();
+        u.path = "http://127.0.0.1:54321/stream.mjpeg".into();
+        let scene = Scene { name: "B".into(), sources: vec![u] };
+        let a = build_args_scene(&cfg, &scene, "rtmp://x/live", false);
+        assert!(a.iter().any(|x| x == "mjpeg"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "desktop" || x.starts_with("title=")), "{a:?}");
+        // belum siap: placeholder, bukan buka browser / full layar
+        let scene2 = Scene { name: "B2".into(), sources: vec![Source::new("url")] };
+        let a2 = build_args_scene(&cfg, &scene2, "rtmp://x/live", false);
+        assert!(!a2.iter().any(|x| x == "desktop"), "{a2:?}");
+    }
+    #[test]
+    fn crop_fit_opacity_area_graph() {
+        let cfg = HashMap::new();
+        let mut a_src = Source::new("area");
+        a_src.cap_x = 100; a_src.cap_y = 50; a_src.cap_w = 800; a_src.cap_h = 600;
+        a_src.crop_l = 10; a_src.crop_r = 10; a_src.fit = "fit".into(); a_src.opacity = 60;
+        a_src.x = 10; a_src.y = 20; a_src.w = 80; a_src.h = 50;
+        let scene = Scene { name: "A".into(), sources: vec![a_src] };
+        let a = build_args_scene(&cfg, &scene, "rtmp://x/live", false).join(" ");
+        assert!(a.contains("-offset_x 100") && a.contains("-video_size 800x600"), "{a}");
+        assert!(a.contains("crop=iw*0.800"), "{a}");
+        assert!(a.contains("force_original_aspect_ratio=decrease"), "{a}");
+        assert!(a.contains("colorchannelmixer=aa=0.60"), "{a}");
+        let mut f = Source::new("desktop"); f.fit = "fill".into();
+        let a2 = build_args_scene(&cfg, &Scene { name: "F".into(), sources: vec![f] },
+            "rtmp://x/live", false).join(" ");
+        assert!(a2.contains("force_original_aspect_ratio=increase"), "{a2}");
     }
     #[test]
     fn match_title_exact() {
