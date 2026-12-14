@@ -1,6 +1,6 @@
 [package]
 name = "tiktok-studio-lite"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 description = "TikTok Studio Lite versi Rust - alat live ringan, bukan aplikasi resmi TikTok"
 

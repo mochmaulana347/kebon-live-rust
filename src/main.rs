@@ -551,7 +551,15 @@ fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<Strin
     let crop = if ct + cb + cl + cr > 0 {
         format!("crop=iw-{}:ih-{}:{cl}:{ct},", cl + cr, ct + cb)
     } else { String::new() };
-    let vf = format!("{crop}scale={ow}:{oh}:force_original_aspect_ratio=decrease,pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
+    // Preset Stage Portrait: stage 9:16 di tengah desktop landscape dipotong
+    // tengah persis rasio output lalu di-scale penuh, tanpa pad/black bar.
+    // crop atas/bawah (bar browser + taskbar) diterapkan dulu, slider tetap jalan.
+    let stage = get(cfg, "stage_portrait", "0") == "1";
+    let vf = if stage {
+        format!("{crop}crop=w='trunc(min(iw\\,ih*{ow}/{oh})/2)*2':h='trunc(min(ih\\,iw*{oh}/{ow})/2)*2':x='(iw-ow)/2':y='(ih-oh)/2',scale={ow}:{oh},setsar=1,fps={fps},format=yuv420p")
+    } else {
+        format!("{crop}scale={ow}:{oh}:force_original_aspect_ratio=decrease,pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
+    };
     a.extend(["-vf".into(), vf, "-c:v".into(), encoder.clone(),
               "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
               "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate,
@@ -875,7 +883,19 @@ impl eframe::App for App {
             combo(ui,"Capture:",&mut self.cfg,"capture",&[("desktop","Seluruh desktop"),("monitor","Display / monitor pilihan"),("window","Window pilihan")]);
             ui.strong("Crop tangkapan (px) - buang bar browser tanpa F11");
             ui.horizontal(|ui|{
+                if ui.button("Preset Stage Portrait (penuh 9:16)").clicked(){
+                    self.cfg.insert("stage_portrait".into(),"1".into());
+                    self.cfg.insert("crop_top".into(),"120".into());
+                    self.cfg.insert("crop_bottom".into(),"48".into());
+                    self.cfg.insert("crop_left".into(),"0".into());
+                    self.cfg.insert("crop_right".into(),"0".into());
+                    self.cfg.insert("res".into(),"720x1280".into());
+                    self.cfg.insert("width".into(),"720".into());
+                    self.cfg.insert("height".into(),"1280".into());
+                    self.save_cfg(); self.log.push("Preset Stage Portrait: stage tengah dipotong 9:16 memenuhi frame, bar browser+taskbar dibuang. Maksimalkan jendela stage dulu; geser slider atas/bawah kalau masih ada bar/kepotong.".into());
+                }
                 if ui.button("Preset Antrian (crop atas 120)").clicked(){
+                    self.cfg.insert("stage_portrait".into(),"0".into());
                     self.cfg.insert("crop_top".into(),"120".into());
                     self.cfg.insert("crop_bottom".into(),"0".into());
                     self.cfg.insert("crop_left".into(),"0".into());
@@ -883,10 +903,12 @@ impl eframe::App for App {
                     self.save_cfg(); self.log.push("Preset Antrian: crop atas 120px. Geser slider kalau bar masih kelihatan/kepotong.".into());
                 }
                 if ui.button("Reset crop").clicked(){
+                    self.cfg.insert("stage_portrait".into(),"0".into());
                     for k in ["crop_top","crop_bottom","crop_left","crop_right"] { self.cfg.insert(k.into(),"0".into()); }
                     self.save_cfg();
                 }
             });
+            if get(&self.cfg,"stage_portrait","0")=="1" { ui.label("Stage Portrait AKTIF (crop tengah 9:16, tanpa black bar)"); }
             for (key,label,max) in [("crop_top","Crop atas",300),("crop_bottom","Crop bawah",300),
                                     ("crop_left","Crop kiri",600),("crop_right","Crop kanan",600)] {
                 let mut v: i32 = get(&self.cfg,key,"0").parse().unwrap_or(0);
@@ -1012,6 +1034,19 @@ mod tests {
         assert!(a4.iter().any(|x| x.contains("crop=iw-50:ih-130:20:120")), "{a4:?}");
         let a0 = build_args(&HashMap::new(), "rtmp://x/live", "");
         assert!(!a0.iter().any(|x| x.contains("crop=")));
+    }
+    #[test]
+    fn stage_portrait_penuh_tanpa_pad() {
+        let mut cfg = HashMap::new();
+        for (k,v) in [("stage_portrait","1"),("crop_top","120"),("crop_bottom","48"),
+                      ("width","720"),("height","1280")] {
+            cfg.insert(k.into(), v.into());
+        }
+        let a = build_args(&cfg, "rtmp://x/live", "");
+        let vf = a.iter().find(|x| x.contains("scale=720:1280")).unwrap();
+        assert!(vf.contains("crop=iw-0:ih-168:0:120"), "{vf}");
+        assert!(vf.contains("min(iw\\,ih*720/1280)"), "{vf}");
+        assert!(!vf.contains("pad="), "{vf}");
     }
     #[test]
     fn set_cookie_parse() {
