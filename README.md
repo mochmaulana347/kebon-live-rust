@@ -54,3 +54,16 @@ request polos via curl.exe. Kalau server menolak signed-request,
 `create` berhenti dengan status_code/message sebagai bukti — di titik
 itu reverse total mentok tanpa binary resmi. `kebon-session.txt` berisi
 cookie login: jangan dibagikan, hapus untuk logout.
+
+## GUI (v0.3.0)
+
+Double-click exe = GUI: tombol **Login QR** (QR tampil, scan HP),
+**Cek Akun**, **Buat Room**, **Go Live**, **Stop**, log di bawah.
+Judul live dan jendela yang ditangkap bisa diedit di GUI.
+
+Perbaikan QR: request passport sekarang membawa parameter bridge lengkap
+(`aid=8311`, `app_name=tiktok_live_studio`, `channel=studio`,
+`device_platform=windows`, versi 1.41.2, `device_id`/`install_id`
+persisten di `kebon-device.txt`). Tanpa itu passport balas
+`error_code 3 Enter the correct parameter`. Teruji: QR + token keluar,
+polling status `new`.
