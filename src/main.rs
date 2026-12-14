@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -598,9 +598,14 @@ fn escape_drawtext(s: &str) -> String {
 // teks via drawtext, audio mixer mic+desktop via volume+amix.
 fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, preview: bool) -> Vec<String> {
     let fps = get(cfg, "fps", "30");
-    let (ow, oh): (i32, i32) = if preview { (360, 640) } else {
-        (get(cfg,"width","720").parse().unwrap_or(720), get(cfg,"height","1280").parse().unwrap_or(1280))
-    };
+    let (cw, ch): (i32, i32) = (get(cfg,"width","720").parse().unwrap_or(720),
+        get(cfg,"height","1280").parse().unwrap_or(1280));
+    let (ow, oh): (i32, i32) = if preview {
+        // Preview mengikuti rasio output (portrait/landscape), lebar maks 360.
+        let pw = 360i32;
+        let ph = (pw * ch / cw.max(1)).clamp(160, 640);
+        (pw, ph)
+    } else { (cw, ch) };
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(),
         if preview {"error".into()} else {"info".into()}];
     // input 0: canvas hitam
@@ -637,7 +642,10 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
             "monitor" => {
                 a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
                           "-draw_mouse".into(), "0".into()]);
-                let m = if s.path.contains(',') { s.path.clone() } else { get(cfg, "monitor", "0,0,1920,1080") };
+                // Tanpa rect display terpilih: tangkap area 2x2 di pojok (jelas
+                // salah) + validasi GUI memblokir GO LIVE. Jangan diam-diam
+                // merekam layar utama penuh.
+                let m = if s.path.contains(',') { s.path.clone() } else { "0,0,2,2".to_string() };
                 let p: Vec<&str> = m.split(',').collect();
                 if p.len() == 4 {
                     a.extend(["-offset_x".into(), p[0].into(), "-offset_y".into(), p[1].into(),
@@ -648,7 +656,10 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
             "window" | "url" => {
                 a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
                           "-draw_mouse".into(), "0".into(), "-i".into(),
-                          if s.window.is_empty() { "desktop".into() } else { format!("title={}", s.window) }]);
+                          // gdigrab title= butuh judul PERSIS. Kosong = gagal
+                          // keras, BUKAN fallback desktop/full layar.
+                          if s.window.trim().is_empty() { "title=__WINDOW_BELUM_DIPILIH__".into() }
+                          else { format!("title={}", s.window) }]);
             }
             _ => {
                 a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
@@ -722,7 +733,7 @@ fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, pre
 fn classify_ffmpeg(lines: &[String]) -> String {
     let j = lines.join("\n").to_lowercase();
     if j.contains("failed to find") && j.contains("window") || j.contains("could not find window") || j.contains("can't find window") {
-        "jendela dengan judul itu tidak ketemu (buka Kebon Duren di browser, judul tab harus mengandung teks di kolom Jendela)".into()
+        "window tidak ketemu. Buka window-nya (jangan minimize), klik Muat Ulang Daftar, lalu pilih judul persis dari dropdown Source".into()
     } else if j.contains("unknown encoder") || j.contains("encoder") && (j.contains("not found") || j.contains("error initializing") || j.contains("invalid argument")) && j.contains("qsv") {
         "encoder QuickSync (h264_qsv) gagal di laptop ini".into()
     } else if j.contains("operation not permitted") {
@@ -784,26 +795,25 @@ fn run_ffmpeg_once(cfg: &HashMap<String,String>, scene: &Scene, push: &str, log:
 
 // Push dengan fallback berurutan. Room TIDAK ditutup selama retry;
 // hanya berhenti kalau user Stop atau semua cara gagal.
+// Daftar percobaan push: scene pilihan user saja, fallback hanya encoder
+// dan kandidat URL. TIDAK ADA fallback desktop diam-diam: kalau source
+// window/browser gagal, live berhenti dengan alasan jelas, bukan tiba-tiba
+// merekam seluruh layar.
+fn push_attempts(scene: &Scene, pushes: &[String]) -> Vec<(String, Scene, String, String)> {
+    let mut all = Vec::new();
+    for (pi, push) in pushes.iter().enumerate() {
+        for (label, enc) in [("QuickSync", "h264_qsv"), ("libx264", "libx264")] {
+            all.push((format!("kandidat{} scene '{}' + {label}", pi + 1, scene.name),
+                      scene.clone(), enc.to_string(), push.clone()));
+        }
+    }
+    all
+}
+
 fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String),
             stop: &Arc<AtomicBool>, live_pid: &Arc<Mutex<Option<u32>>>) {
     let scene = current_scene(cfg);
-    let desktop_scene = Scene { name: "Fallback Desktop".into(), sources: vec![Source::new("desktop")] };
-    let simple = scene.sources.len() <= 1 && scene.sources.first().map(|x| x.kind.as_str()) == Some("desktop");
-    // (label, scene, encoder)
-    let mut attempts: Vec<(String, Scene, String)> = vec![
-        (format!("scene '{}' + QuickSync", scene.name), scene.clone(), "h264_qsv".into()),
-        (format!("scene '{}' + libx264", scene.name), scene.clone(), "libx264".into()),
-    ];
-    if !simple {
-        attempts.push(("fallback desktop + QuickSync".into(), desktop_scene.clone(), "h264_qsv".into()));
-        attempts.push(("fallback desktop + libx264".into(), desktop_scene, "libx264".into()));
-    }
-    let mut all: Vec<(String, Scene, String, String)> = Vec::new();
-    for (pi, push) in pushes.iter().enumerate() {
-        for (label, sc, enc) in &attempts {
-            all.push((format!("kandidat{} {label}", pi + 1), sc.clone(), enc.clone(), push.clone()));
-        }
-    }
+    let all = push_attempts(&scene, pushes);
     for (i, (label, sc, enc, push)) in all.iter().enumerate() {
         if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
         let mut c = cfg.clone();
@@ -822,51 +832,182 @@ fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String
     log("Semua cara push gagal. Room ditutup. Perbaiki penyebab di log di atas lalu Go Live lagi.".into());
 }
 
+// ---------- enumerasi device/window (dipakai GUI async + preflight) ----------
+fn ps_lines(script: &str) -> Vec<String> {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", script]);
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    match cmd.output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).lines()
+            .map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+fn enumerate_windows() -> Vec<String> {
+    ps_lines("Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object {$_.MainWindowTitle}")
+}
+fn enumerate_monitors() -> Vec<String> {
+    ps_lines("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { \"$($_.DeviceName) $($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height) primary=$($_.Primary)\" }")
+}
+fn enumerate_dshow() -> (Vec<String>, Vec<String>) {
+    let mut cmd = Command::new(find_ffmpeg());
+    cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    match cmd.output() {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stderr).to_string();
+            let pick = |tag: &str| text.lines().filter(|l| l.contains(tag))
+                .filter_map(|l| l.split('"').nth(1).map(|s| s.to_string())).collect();
+            (pick("(audio)"), pick("(video)"))
+        }
+        Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+// Cocokkan kata kunci ke judul window PERSIS (gdigrab title= exact match).
+fn match_window_title<'a>(windows: &'a [String], keyword: &str) -> Option<&'a String> {
+    let kw = keyword.trim().to_lowercase();
+    if kw.is_empty() { return None; }
+    if let Some(w) = windows.iter().find(|w| w.to_lowercase() == kw) { return Some(w); }
+    windows.iter().filter(|w| w.to_lowercase().contains(&kw))
+        .min_by_key(|w| w.len())
+}
+
+// Preflight sebelum room dibuat: pastikan tiap source benar-benar bisa
+// ditangkap. Gagal = GO LIVE batal SEBELUM room dibuat, tidak ada fallback
+// full layar. Browser source: buka URL bila window belum ada, lalu kunci
+// judul persisnya.
+fn resolve_scene_sources(mut scene: Scene, log: &dyn Fn(String)) -> Result<Scene, String> {
+    let mut windows = enumerate_windows();
+    for src in scene.sources.iter_mut().filter(|x| x.visible) {
+        match src.kind.as_str() {
+            "url" => {
+                if src.url.trim().is_empty() {
+                    return Err(format!("Source '{}': URL browser masih kosong.", src.name));
+                }
+                let keyword = if !src.window.trim().is_empty() { src.window.clone() }
+                    else if src.url.contains("8770") { "Kebon".to_string() }
+                    else { src.url.split('/').nth(2).unwrap_or("").to_string() };
+                if match_window_title(&windows, &keyword).is_none() {
+                    log(format!("Membuka browser source {} ...", src.url));
+                    #[cfg(windows)]
+                    { let _ = Command::new("cmd").args(["/C", "start", "", &src.url]).spawn(); }
+                    for _ in 0..10 {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        windows = enumerate_windows();
+                        if match_window_title(&windows, &keyword).is_some() { break; }
+                    }
+                }
+                match match_window_title(&windows, &keyword) {
+                    Some(title) => {
+                        log(format!("Browser source terkunci ke window: {title}"));
+                        src.window = title.clone();
+                    }
+                    None => return Err(format!(
+                        "Source '{}': window browser untuk {} tidak ketemu (cari kata '{}'). Buka URL itu di browser, jangan minimize, lalu GO LIVE lagi.",
+                        src.name, src.url, keyword)),
+                }
+            }
+            "window" => {
+                if src.window.trim().is_empty() {
+                    return Err(format!("Source '{}': window belum dipilih. Klik Muat Ulang Daftar lalu pilih dari dropdown.", src.name));
+                }
+                match match_window_title(&windows, &src.window.clone()) {
+                    Some(title) => { src.window = title.clone(); }
+                    None => return Err(format!(
+                        "Source '{}': window '{}' tidak ada sekarang. Buka window-nya (jangan minimize), Muat Ulang Daftar, pilih ulang.",
+                        src.name, src.window)),
+                }
+            }
+            "monitor" => {
+                let ok = src.path.split(',').count() == 4
+                    && src.path.split(',').all(|v| v.trim().parse::<i32>().is_ok());
+                if !ok {
+                    return Err(format!("Source '{}': display belum dipilih. Klik Muat Ulang Daftar lalu pilih display.", src.name));
+                }
+            }
+            "image" => {
+                if src.path.trim().is_empty() || !std::path::Path::new(src.path.trim()).exists() {
+                    return Err(format!("Source '{}': file gambar tidak ketemu: {}", src.name, src.path));
+                }
+            }
+            "camera" => {
+                if src.device.trim().is_empty() {
+                    return Err(format!("Source '{}': kamera belum dipilih.", src.name));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(scene)
+}
+
 // ---------- GUI: TikTok Studio Lite (versi Rust) ----------
-// Layout meniru TikTok LIVE Studio: header kontrol live, panel source kiri,
-// preview scene tengah, pengaturan + chat kanan, log bawah. Warna solid
-// khas TikTok (#161823, pink #FE2C55, cyan #25F4EE), tanpa glow/gradient.
-enum Msg { Log(String), Qr(egui::ColorImage), Busy(bool), Stats(String), Preview(egui::ColorImage) }
+// Layout OBS Lite: kiri Akun+Scene+Source, tengah Preview besar,
+// kanan Properti source + Pengaturan + Audio. Tombol besar, teks jelas,
+// TANPA emoji (font egui tidak punya emoji -> jadi kotak tofu).
+// Warna solid khas TikTok (#161823, pink #FE2C55, cyan #25F4EE), tanpa glow.
+enum Msg {
+    Log(String),
+    Qr(egui::ColorImage),
+    Busy(bool),
+    Stats(String),
+    Preview(egui::ColorImage),
+    PreviewError(String),
+    Devices { windows: Vec<String>, monitors: Vec<String>, audio: Vec<String>, video: Vec<String> },
+}
 
 const BG: egui::Color32 = egui::Color32::from_rgb(22, 24, 35);
 const PANEL: egui::Color32 = egui::Color32::from_rgb(30, 32, 45);
-const PANEL2: egui::Color32 = egui::Color32::from_rgb(38, 41, 56);
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(42, 45, 62);
 const PINK: egui::Color32 = egui::Color32::from_rgb(254, 44, 85);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(37, 244, 238);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(170, 175, 190);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(175, 180, 195);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(32, 199, 120);
 
 struct App {
     rx: Receiver<Msg>, tx: Sender<Msg>, log: Vec<String>, qr_tex: Option<egui::TextureHandle>,
-    cfg: HashMap<String,String>, busy: bool, windows: Vec<String>, monitors: Vec<String>,
+    cfg: HashMap<String, String>, busy: bool, windows: Vec<String>, monitors: Vec<String>,
     audio_devices: Vec<String>, accounts: Vec<String>, new_account: String,
     live_pid: Arc<Mutex<Option<u32>>>, stop_flag: Arc<AtomicBool>,
     live_since: Option<std::time::Instant>, stats: String,
-    preview_tex: Option<egui::TextureHandle>, preview_on: bool,
+    preview_tex: Option<egui::TextureHandle>, preview_on: bool, preview_error: String,
     scenes: Vec<Scene>, active_scene: usize, sel_source: usize, video_devices: Vec<String>,
     preview_busy: Arc<AtomicBool>, last_preview: std::time::Instant,
+    devices_loading: bool, show_log: bool,
 }
+
 impl App {
     fn new() -> Self {
         let (tx, rx) = channel();
         let mut cfg = load_config();
-        for (k,v) in [("title","Live seru hari ini"),("capture","desktop"),("width","720"),("height","1280"),
-            ("fps","30"),("bitrate","2500k"),("encoder","h264_qsv"),("audio_mode","silent"),
-            ("url","http://127.0.0.1:8770"),("account","akun-utama"),
-            ("mic_on","0"),("mic_vol","100"),("desk_on","0"),("desk_vol","80")] {
+        for (k, v) in [("title", "Live seru hari ini"), ("capture", "desktop"), ("width", "720"), ("height", "1280"),
+            ("fps", "30"), ("bitrate", "2500k"), ("encoder", "h264_qsv"), ("audio_mode", "silent"),
+            ("url", "http://127.0.0.1:8770"), ("account", "akun-utama"),
+            ("mic_on", "0"), ("mic_vol", "100"), ("desk_on", "0"), ("desk_vol", "80")] {
             cfg.entry(k.into()).or_insert_with(|| v.into());
         }
-        let accounts = list_accounts();
+        let mut accounts = list_accounts();
+        if accounts.is_empty() { accounts.push("akun-utama".to_string()); }
         let (scenes, active_scene) = load_scenes();
         let acc = cfg["account"].clone();
         set_session_file(&format!("accounts/{acc}.txt"));
-        Self { rx, tx, log: vec!["TikTok Studio Lite (versi Rust) — bukan aplikasi resmi TikTok.".into(),
-            "Login QR, pilih source, atur kualitas, klik GO LIVE.".into()], qr_tex: None, cfg, busy: false,
+        let mut app = Self { rx, tx, log: vec![
+            "TikTok Studio Lite (versi Rust) - bukan aplikasi resmi TikTok.".into(),
+            "Langkah: 1) Login QR  2) Pilih Source  3) GO LIVE".into()],
+            qr_tex: None, cfg, busy: false,
             windows: Vec::new(), monitors: Vec::new(), audio_devices: Vec::new(),
             accounts, new_account: String::new(), live_pid: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new(),
-            preview_tex: None, preview_on: true, scenes, active_scene, sel_source: 0,
+            preview_tex: None, preview_on: true, preview_error: String::new(),
+            scenes, active_scene, sel_source: 0,
             video_devices: Vec::new(), preview_busy: Arc::new(AtomicBool::new(false)),
-            last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10) }
+            last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            devices_loading: false, show_log: true };
+        app.refresh_devices();
+        app
     }
     fn logger(tx: Sender<Msg>) -> impl Fn(String) { move |s| { let _ = tx.send(Msg::Log(s)); } }
     fn save_cfg(&self) { save_config(&self.cfg); }
@@ -885,17 +1026,17 @@ impl App {
                 match qrcode::QrCode::new(qr.index_url.as_bytes()) {
                     Ok(code) => {
                         let w = code.width(); let colors = code.to_colors();
-                        let scale = 6usize; let quiet = 4usize; let size = (w + quiet*2)*scale;
-                        let mut px = vec![255u8; size*size*4];
-                        for y in 0..w { for x in 0..w { if colors[y*w+x]==qrcode::Color::Dark {
+                        let scale = 6usize; let quiet = 4usize; let size = (w + quiet * 2) * scale;
+                        let mut px = vec![255u8; size * size * 4];
+                        for y in 0..w { for x in 0..w { if colors[y * w + x] == qrcode::Color::Dark {
                             for dy in 0..scale { for dx in 0..scale {
-                                let i = (((y+quiet)*scale+dy)*size + (x+quiet)*scale+dx)*4;
-                                px[i]=0; px[i+1]=0; px[i+2]=0;
+                                let i = (((y + quiet) * scale + dy) * size + (x + quiet) * scale + dx) * 4;
+                                px[i] = 0; px[i + 1] = 0; px[i + 2] = 0;
                             } }
                         } } }
-                        let _ = tx.send(Msg::Qr(egui::ColorImage::from_rgba_unmultiplied([size,size],&px)));
+                        let _ = tx.send(Msg::Qr(egui::ColorImage::from_rgba_unmultiplied([size, size], &px)));
                         log("Scan QR pakai aplikasi TikTok.".into());
-                        if poll_qr(&qr,&log) { whoami(&log); }
+                        if poll_qr(&qr, &log) { whoami(&log); }
                     }
                     Err(e) => log(format!("QR gagal: {e}")),
                 }
@@ -903,218 +1044,336 @@ impl App {
             let _ = tx.send(Msg::Busy(false));
         });
     }
-    fn do_whoami(&mut self) { let tx=self.tx.clone(); std::thread::spawn(move|| whoami(&Self::logger(tx))); }
-    fn do_live(&mut self) {
-        self.save_cfg(); self.busy = true; self.stop_flag.store(false, Ordering::SeqCst);
-        self.live_since = Some(std::time::Instant::now());
-        save_scenes(&self.scenes, self.active_scene);
-        let mut scene = self.scenes[self.active_scene].clone();
-        for src in scene.sources.iter_mut() {
-            if src.kind == "url" && src.visible {
-                self.log.push(format!("Membuka browser source {} ...", src.url));
-                #[cfg(windows)] { let _ = Command::new("cmd").args(["/C","start","",&src.url]).spawn(); }
-                if src.window.is_empty() { src.window = "Kebon".into(); }
+    fn do_whoami(&mut self) { let tx = self.tx.clone(); std::thread::spawn(move || whoami(&Self::logger(tx))); }
+
+    fn validate(&self) -> Option<String> {
+        let scene = &self.scenes[self.active_scene];
+        let visible: Vec<&Source> = scene.sources.iter().filter(|x| x.visible).collect();
+        if visible.is_empty() {
+            return Some("Belum ada source tampil. Tambah source di panel kiri.".into());
+        }
+        for src in visible {
+            match src.kind.as_str() {
+                "window" if src.window.trim().is_empty() =>
+                    return Some(format!("Source '{}': window belum dipilih. Pilih di panel kanan.", src.name)),
+                "url" if src.url.trim().is_empty() =>
+                    return Some(format!("Source '{}': URL browser masih kosong.", src.name)),
+                "monitor" if src.path.split(',').count() != 4 =>
+                    return Some(format!("Source '{}': display belum dipilih. Pilih di panel kanan.", src.name)),
+                "image" if src.path.trim().is_empty() =>
+                    return Some(format!("Source '{}': path gambar masih kosong.", src.name)),
+                "camera" if src.device.trim().is_empty() =>
+                    return Some(format!("Source '{}': kamera belum dipilih.", src.name)),
+                _ => {}
             }
         }
-        if scene.sources.iter().any(|x| x.kind=="url" && x.visible) {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+        None
+    }
+
+    fn do_live(&mut self) {
+        if let Some(err) = self.validate() {
+            self.log.push(format!("GO LIVE batal: {err}"));
+            return;
         }
-        set_current_scene(scene);
-        let tx=self.tx.clone(); let cfg=self.cfg.clone();
-        let title=get(&cfg,"title","Live seru hari ini");
-        let live_pid=self.live_pid.clone(); let stop_flag=self.stop_flag.clone();
+        self.save_cfg(); self.busy = true; self.stop_flag.store(false, Ordering::SeqCst);
+        save_scenes(&self.scenes, self.active_scene);
+        let scene = self.scenes[self.active_scene].clone();
+        let tx = self.tx.clone(); let cfg = self.cfg.clone();
+        let title = get(&cfg, "title", "Live seru hari ini");
+        let live_pid = self.live_pid.clone(); let stop_flag = self.stop_flag.clone();
+        self.log.push("Menyiapkan source (preflight)...".into());
         std::thread::spawn(move || {
-            let log=Self::logger(tx.clone());
-            let Some((room,stream,push))=create_room(&title,&log) else {
+            let log = Self::logger(tx.clone());
+            let scene = match resolve_scene_sources(scene, &log) {
+                Ok(s) => s,
+                Err(e) => {
+                    log(format!("GO LIVE batal: {e}"));
+                    let _ = tx.send(Msg::Busy(false));
+                    return;
+                }
+            };
+            set_current_scene(scene);
+            let Some((room, stream, push)) = create_room(&title, &log) else {
                 log("MENTOK: createRoom tidak memberi push_url.".into());
-                let _=tx.send(Msg::Busy(false)); return;
+                let _ = tx.send(Msg::Busy(false)); return;
             };
             log(format!("Room {room} dibuat. Push mulai..."));
-            let (r2,s2,stop2,tx2)=(room.clone(),stream.clone(),stop_flag.clone(),tx.clone());
-            std::thread::spawn(move||{
-                let log2=Self::logger(tx2.clone());
+            let (r2, s2, stop2, tx2) = (room.clone(), stream.clone(), stop_flag.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let log2 = Self::logger(tx2.clone());
                 while !stop2.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_secs(5));
-                    if stop2.load(Ordering::SeqCst){break;}
-                    ping_anchor(&r2,&s2,"2",&log2);
-                    let resp=curl_req(&format!("https://webcast.tiktokv.com/webcast/room/info/?room_id={r2}"),None);
-                    let users=json_str(&resp,"user_count").unwrap_or_else(||"-".into());
-                    let likes=json_str(&resp,"like_count").unwrap_or_else(||"-".into());
-                    let _=tx2.send(Msg::Stats(format!("Penonton: {users} · Like: {likes}")));
+                    if stop2.load(Ordering::SeqCst) { break; }
+                    ping_anchor(&r2, &s2, "2", &log2);
+                    let resp = curl_req(&format!("https://webcast.tiktokv.com/webcast/room/info/?room_id={r2}"), None);
+                    let users = json_str(&resp, "user_count").unwrap_or_else(|| "-".into());
+                    let likes = json_str(&resp, "like_count").unwrap_or_else(|| "-".into());
+                    let _ = tx2.send(Msg::Stats(format!("Penonton: {users} - Like: {likes}")));
                 }
             });
-            run_push(&cfg,&push,&log,&stop_flag,&live_pid);
-            stop_flag.store(true,Ordering::SeqCst);
-            ping_anchor(&room,&stream,"4",&log);
+            run_push(&cfg, &push, &log, &stop_flag, &live_pid);
+            stop_flag.store(true, Ordering::SeqCst);
+            ping_anchor(&room, &stream, "4", &log);
             log("Live selesai, room ditutup.".into());
-            let _=tx.send(Msg::Busy(false));
+            let _ = tx.send(Msg::Busy(false));
         });
+        self.live_since = Some(std::time::Instant::now());
     }
     fn do_stop(&mut self) {
-        self.stop_flag.store(true,Ordering::SeqCst); self.live_since=None;
-        if let Some(pid)=*self.live_pid.lock().unwrap() {
-            let _=Command::new("taskkill").args(["/PID",&pid.to_string(),"/F"]).output();
+        self.stop_flag.store(true, Ordering::SeqCst); self.live_since = None;
+        if let Some(pid) = *self.live_pid.lock().unwrap() {
+            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
             self.log.push("Stop dikirim.".into());
         }
     }
     fn refresh_devices(&mut self) {
-        let out=Command::new("powershell").args(["-NoProfile","-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { \"$($_.DeviceName) $($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height) primary=$($_.Primary)\" }"]).output();
-        if let Ok(o)=out { self.monitors=String::from_utf8_lossy(&o.stdout).lines().map(|l|l.trim().to_string()).filter(|l|!l.is_empty()).collect(); }
-        let out=Command::new("powershell").args(["-NoProfile","-Command",
-            "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object {$_.MainWindowTitle}"]).output();
-        if let Ok(o)=out { self.windows=String::from_utf8_lossy(&o.stdout).lines().map(|l|l.trim().to_string()).filter(|l|!l.is_empty()).collect(); }
-        let out=Command::new(find_ffmpeg()).args(["-hide_banner","-list_devices","true","-f","dshow","-i","dummy"]).output();
-        if let Ok(o)=out {
-            let text=String::from_utf8_lossy(&o.stderr).to_string();
-            self.audio_devices=text.lines().filter(|l|l.contains("(audio)"))
-                .filter_map(|l|l.split('"').nth(1).map(|s|s.to_string())).collect();
-            self.video_devices=text.lines().filter(|l|l.contains("(video)"))
-                .filter_map(|l|l.split('"').nth(1).map(|s|s.to_string())).collect();
-        }
-        self.log.push(format!("Display: {} · Window: {} · Audio: {}",self.monitors.len(),self.windows.len(),self.audio_devices.len()));
+        if self.devices_loading { return; }
+        self.devices_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let windows = enumerate_windows();
+            let monitors = enumerate_monitors();
+            let (audio, video) = enumerate_dshow();
+            let _ = tx.send(Msg::Devices { windows, monitors, audio, video });
+        });
     }
-    // Preview scene: satu frame gdigrab via ffmpeg rawvideo (tanpa crate gambar).
-    // Hanya saat tidak live supaya tidak makan CPU laptop kentang.
+    fn preview_size(&self) -> (usize, usize) {
+        let cw: i32 = get(&self.cfg, "width", "720").parse().unwrap_or(720);
+        let ch: i32 = get(&self.cfg, "height", "1280").parse().unwrap_or(1280);
+        let pw = 360i32;
+        let ph = (pw * ch / cw.max(1)).clamp(160, 640);
+        (pw as usize, ph as usize)
+    }
     fn maybe_preview(&mut self) {
         if !self.preview_on || self.busy || self.preview_busy.load(Ordering::SeqCst) { return; }
-        if self.last_preview.elapsed() < std::time::Duration::from_millis(1500) { return; }
+        if self.last_preview.elapsed() < std::time::Duration::from_millis(2000) { return; }
+        if let Some(err) = self.validate() {
+            if self.preview_error != err { self.preview_error = err; }
+            return;
+        }
         self.last_preview = std::time::Instant::now();
         self.preview_busy.store(true, Ordering::SeqCst);
         let cfg = self.cfg.clone(); let tx = self.tx.clone(); let busy = self.preview_busy.clone();
         let scene = self.scenes[self.active_scene].clone();
+        let (pw, ph) = self.preview_size();
         std::thread::spawn(move || {
-            let (pw, ph) = (360usize, 640usize);
             let a = build_args_scene(&cfg, &scene, "", true);
             let mut cmd = Command::new(find_ffmpeg());
-            cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::null());
+            cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::piped());
             #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
-            if let Ok(out) = cmd.output() {
-                if out.stdout.len() >= pw*ph*3 {
-                    let img = egui::ColorImage::from_rgb([pw,ph], &out.stdout[..pw*ph*3]);
+            match cmd.output() {
+                Ok(out) if out.stdout.len() >= pw * ph * 3 => {
+                    let img = egui::ColorImage::from_rgb([pw, ph], &out.stdout[..pw * ph * 3]);
                     let _ = tx.send(Msg::Preview(img));
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).to_string();
+                    let lines: Vec<String> = err.lines().map(|l| l.to_string()).collect();
+                    let _ = tx.send(Msg::PreviewError(classify_ffmpeg(&lines)));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::PreviewError(format!(
+                        "ffmpeg.exe tidak ketemu ({e}). Taruh ffmpeg.exe di sebelah exe ini.")));
                 }
             }
             busy.store(false, Ordering::SeqCst);
         });
     }
 }
-fn combo(ui:&mut egui::Ui,label:&str,cfg:&mut HashMap<String,String>,key:&str,opts:&[(&str,&str)]) {
-    ui.horizontal(|ui|{ ui.label(egui::RichText::new(label).color(MUTED));
-        let cur=cfg.get(key).cloned().unwrap_or_default();
-        let cur_label=opts.iter().find(|(v,_)|*v==cur).map(|(_,l)|*l).unwrap_or(&cur);
-        egui::ComboBox::from_id_salt(key).selected_text(cur_label.to_string()).show_ui(ui,|ui|{
-            for (v,l) in opts { if ui.selectable_label(cur==*v,*l).clicked(){ cfg.insert(key.into(),v.to_string()); } }
-        });
-    });
-}
-fn section(ui:&mut egui::Ui, title:&str) {
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(title).strong().color(CYAN).size(13.0));
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(title).strong().color(CYAN).size(14.0));
     ui.separator();
+    ui.add_space(4.0);
 }
+fn big_button(ui: &mut egui::Ui, text: &str, fill: egui::Color32) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).strong().size(15.0))
+        .fill(fill).min_size(egui::vec2(ui.available_width(), 42.0)))
+}
+fn combo(ui: &mut egui::Ui, label: &str, cfg: &mut HashMap<String, String>, key: &str, opts: &[(&str, &str)]) {
+    ui.label(egui::RichText::new(label).color(MUTED).size(13.0));
+    let cur = cfg.get(key).cloned().unwrap_or_default();
+    let cur_label = opts.iter().find(|(v, _)| *v == cur).map(|(_, l)| *l).unwrap_or(&cur);
+    egui::ComboBox::from_id_salt(key).selected_text(cur_label.to_string())
+        .width(ui.available_width()).show_ui(ui, |ui| {
+            for (v, l) in opts {
+                if ui.selectable_label(cur == *v, *l).clicked() { cfg.insert(key.into(), v.to_string()); }
+            }
+        });
+    ui.add_space(4.0);
+}
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "desktop" => "Seluruh Layar", "monitor" => "Display Pilihan",
+        "window" => "Window", "url" => "Browser", "image" => "Gambar",
+        "text" => "Teks", "camera" => "Kamera", _ => "Source",
+    }
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx:&egui::Context, _f:&mut eframe::Frame) {
-        while let Ok(m)=self.rx.try_recv(){ match m{
-            Msg::Log(s)=>self.log.push(s),
-            Msg::Qr(img)=>self.qr_tex=Some(ctx.load_texture("qr",img,egui::TextureOptions::NEAREST)),
-            Msg::Busy(b)=>{self.busy=b; if !b {self.live_since=None;}},
-            Msg::Stats(s)=>self.stats=s,
-            Msg::Preview(img)=>self.preview_tex=Some(ctx.load_texture("preview",img,egui::TextureOptions::LINEAR)),
-        }}
+    fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        while let Ok(m) = self.rx.try_recv() { match m {
+            Msg::Log(s) => self.log.push(s),
+            Msg::Qr(img) => self.qr_tex = Some(ctx.load_texture("qr", img, egui::TextureOptions::NEAREST)),
+            Msg::Busy(b) => { self.busy = b; if !b { self.live_since = None; } }
+            Msg::Stats(s) => self.stats = s,
+            Msg::Preview(img) => {
+                self.preview_tex = Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
+                self.preview_error.clear();
+            }
+            Msg::PreviewError(e) => {
+                if self.preview_error != e {
+                    self.log.push(format!("Preview gagal: {e}"));
+                    self.preview_error = e;
+                }
+            }
+            Msg::Devices { windows, monitors, audio, video } => {
+                self.devices_loading = false;
+                self.log.push(format!("Daftar dimuat: {} display, {} window, {} audio, {} kamera.",
+                    monitors.len(), windows.len(), audio.len(), video.len()));
+                self.windows = windows; self.monitors = monitors;
+                self.audio_devices = audio; self.video_devices = video;
+                if let Some(first) = self.monitors.first().cloned() {
+                    if let Some(rect) = first.split_whitespace().nth(1) {
+                        for sc in self.scenes.iter_mut() {
+                            for src in sc.sources.iter_mut() {
+                                if src.kind == "monitor" && src.path.split(',').count() != 4 {
+                                    src.path = rect.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } }
         self.maybe_preview();
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        let mut style=(*ctx.style()).clone();
-        style.visuals.panel_fill=BG;
-        style.visuals.window_fill=BG;
-        style.visuals.override_text_color=Some(egui::Color32::WHITE);
-        style.visuals.widgets.inactive.bg_fill=PANEL2;
-        style.visuals.widgets.hovered.bg_fill=egui::Color32::from_rgb(52,56,72);
-        style.visuals.selection.bg_fill=PINK;
-        style.visuals.extreme_bg_color=egui::Color32::from_rgb(14,15,24);
+
+        let mut style = (*ctx.style()).clone();
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = BG;
+        style.visuals.override_text_color = Some(egui::Color32::WHITE);
+        style.visuals.widgets.inactive.bg_fill = PANEL2;
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(56, 60, 78);
+        style.visuals.selection.bg_fill = PINK;
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(14, 15, 24);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles.insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(15.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional));
         ctx.set_style(style);
-        let live=self.live_pid.lock().unwrap().is_some();
-        // ---- header kontrol live ----
-        egui::TopBottomPanel::top("header").exact_height(58.0)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(10.0)).show(ctx,|ui|{
-            ui.horizontal(|ui|{
-                ui.label(egui::RichText::new("♪").size(26.0).color(PINK).strong());
-                ui.vertical(|ui|{
-                    ui.label(egui::RichText::new("TikTok Studio Lite").size(17.0).strong());
-                    ui.label(egui::RichText::new("versi Rust · bukan aplikasi resmi TikTok").size(10.0).color(MUTED));
+
+        let live = self.live_pid.lock().unwrap().is_some();
+        let validation = self.validate();
+
+        egui::TopBottomPanel::top("header").exact_height(66.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(12.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("TikTok Studio Lite").size(19.0).strong());
+                    ui.label(egui::RichText::new("versi Rust - bukan aplikasi resmi TikTok").size(11.0).color(MUTED));
                 });
-                ui.add_space(18.0);
-                if let Some(t)=self.live_since {
-                    let s=t.elapsed().as_secs();
-                    ui.label(egui::RichText::new(format!("● LIVE {:02}:{:02}:{:02}",s/3600,(s%3600)/60,s%60))
-                        .color(PINK).strong().size(15.0));
+                ui.add_space(24.0);
+                if let Some(t) = self.live_since {
+                    let s = t.elapsed().as_secs();
+                    ui.label(egui::RichText::new(format!("LIVE {:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60))
+                        .color(PINK).strong().size(17.0));
                 } else {
-                    ui.label(egui::RichText::new("○ Tidak live").color(MUTED).size(14.0));
+                    ui.label(egui::RichText::new("Tidak live").color(MUTED).size(15.0));
                 }
-                if !self.stats.is_empty(){ ui.label(egui::RichText::new(&self.stats).color(CYAN)); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                if !self.stats.is_empty() { ui.label(egui::RichText::new(&self.stats).color(CYAN).size(14.0)); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if live || self.busy {
-                        let stop=egui::Button::new(egui::RichText::new("■ Akhiri Live").strong())
-                            .fill(egui::Color32::from_rgb(70,74,90)).min_size(egui::vec2(130.0,38.0));
-                        if ui.add(stop).clicked(){self.do_stop();}
+                        let stop = egui::Button::new(egui::RichText::new("Akhiri Live").strong().size(16.0))
+                            .fill(egui::Color32::from_rgb(70, 74, 90)).min_size(egui::vec2(160.0, 44.0));
+                        if ui.add(stop).clicked() { self.do_stop(); }
                         if self.busy && !live { ui.spinner(); }
                     } else {
-                        let go=egui::Button::new(egui::RichText::new("▶ GO LIVE").strong().size(15.0))
-                            .fill(PINK).min_size(egui::vec2(140.0,38.0));
-                        if ui.add(go).clicked(){self.do_live();}
+                        let go = egui::Button::new(egui::RichText::new("GO LIVE").strong().size(17.0))
+                            .fill(if validation.is_none() { PINK } else { egui::Color32::from_rgb(90, 60, 70) })
+                            .min_size(egui::vec2(170.0, 44.0));
+                        if ui.add(go).clicked() { self.do_live(); }
                     }
                 });
             });
         });
-        // ---- log bawah ----
-        egui::TopBottomPanel::bottom("log").exact_height(128.0)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(8.0)).show(ctx,|ui|{
-            ui.label(egui::RichText::new("Log").strong().color(CYAN).size(12.0));
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui,|ui|{
-                for line in &self.log{ui.monospace(egui::RichText::new(line).size(11.0).color(MUTED));}
+
+        if self.show_log {
+            egui::TopBottomPanel::bottom("log").exact_height(118.0)
+                .frame(egui::Frame::none().fill(PANEL).inner_margin(10.0)).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Log").strong().color(CYAN).size(13.0));
+                    if ui.small_button("Sembunyikan").clicked() { self.show_log = false; }
+                });
+                egui::ScrollArea::vertical().id_salt("logscroll").stick_to_bottom(true).show(ui, |ui| {
+                    for line in &self.log { ui.monospace(egui::RichText::new(line).size(12.0).color(MUTED)); }
+                });
             });
-        });
-        // ---- panel source kiri ----
-        egui::SidePanel::left("source").exact_width(272.0)
-            .frame(egui::Frame::none().fill(BG).inner_margin(10.0)).show(ctx,|ui|{
-            egui::ScrollArea::vertical().show(ui,|ui|{
-            section(ui,"AKUN");
-            let accs=self.accounts.clone(); let cur=get(&self.cfg,"account","akun-utama");
+        }
+
+        egui::SidePanel::left("kiri").exact_width(310.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(12.0)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("kiriscroll").show(ui, |ui| {
+            section(ui, "1. AKUN");
+            let accs = self.accounts.clone();
+            let cur = get(&self.cfg, "account", "akun-utama");
             for a in &accs {
-                if ui.selectable_label(*a==cur,format!("👤 {a}")).clicked() && *a!=cur { self.switch_account(a.clone()); }
+                let fill = if *a == cur { PINK } else { PANEL2 };
+                if ui.add(egui::Button::new(format!("Akun: {a}")).fill(fill)
+                    .min_size(egui::vec2(ui.available_width(), 38.0))).clicked() && *a != cur {
+                    self.switch_account(a.clone());
+                }
             }
-            ui.horizontal(|ui|{ ui.text_edit_singleline(&mut self.new_account);
-                if ui.button("+ Akun").clicked() && !self.new_account.trim().is_empty() {
-                    let name=self.new_account.trim().replace(' ',"-");
-                    let _=std::fs::write(accounts_dir().join(format!("{name}.txt")),"");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_account)
+                    .hint_text("nama akun baru").desired_width(170.0));
+                if ui.add(egui::Button::new("+ Akun").min_size(egui::vec2(90.0, 38.0))).clicked()
+                    && !self.new_account.trim().is_empty() {
+                    let name = self.new_account.trim().replace(' ', "-");
+                    let _ = std::fs::write(accounts_dir().join(format!("{name}.txt")), "");
                     self.new_account.clear(); self.switch_account(name);
-                }});
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!self.busy,egui::Button::new("Login QR")).clicked(){self.do_qr();}
-                if ui.button("Cek Akun").clicked(){self.do_whoami();}
-                if ui.button("🗑").on_hover_text("Hapus akun aktif").clicked() {
-                    let _=std::fs::remove_file(accounts_dir().join(format!("{cur}.txt")));
-                    self.accounts=list_accounts();
-                    if let Some(first)=self.accounts.first().cloned(){ self.switch_account(first); }
                 }
             });
-            if let Some(tex)=&self.qr_tex{ ui.image((tex.id(),egui::vec2(220.0,220.0))); }
-            section(ui,"SCENE");
+            if big_button(ui, "Login QR (scan HP)", PANEL2).clicked() && !self.busy { self.do_qr(); }
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Cek Akun").min_size(egui::vec2(135.0, 38.0))).clicked() { self.do_whoami(); }
+                if ui.add(egui::Button::new("Hapus Akun").min_size(egui::vec2(135.0, 38.0)))
+                    .on_hover_text("Hapus sesi akun aktif").clicked() {
+                    let _ = std::fs::remove_file(accounts_dir().join(format!("{cur}.txt")));
+                    self.accounts = list_accounts();
+                    if let Some(first) = self.accounts.first().cloned() { self.switch_account(first); }
+                }
+            });
+            if let Some(tex) = &self.qr_tex {
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| { ui.image((tex.id(), egui::vec2(230.0, 230.0))); });
+                ui.label(egui::RichText::new("Scan QR ini pakai aplikasi TikTok.").color(CYAN));
+            }
+
+            section(ui, "2. SCENE");
             let scene_names: Vec<String> = self.scenes.iter().map(|s| s.name.clone()).collect();
             for (i, name) in scene_names.iter().enumerate() {
-                if ui.selectable_label(i == self.active_scene, format!("🎬 {name}")).clicked() {
+                let fill = if i == self.active_scene { egui::Color32::from_rgb(20, 90, 100) } else { PANEL2 };
+                if ui.add(egui::Button::new(name.clone()).fill(fill)
+                    .min_size(egui::vec2(ui.available_width(), 38.0))).clicked() {
                     self.active_scene = i; self.sel_source = 0;
+                    self.preview_error.clear();
                     save_scenes(&self.scenes, self.active_scene);
                 }
             }
-            ui.horizontal(|ui|{
-                if ui.button("+ Scene").clicked() {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("+ Scene").min_size(egui::vec2(135.0, 38.0))).clicked() {
                     let n = self.scenes.len() + 1;
                     self.scenes.push(Scene { name: format!("Scene {n}"), sources: vec![Source::new("desktop")] });
                     self.active_scene = self.scenes.len() - 1; self.sel_source = 0;
                     save_scenes(&self.scenes, self.active_scene);
                 }
-                if ui.button("🗑 Scene").clicked() && self.scenes.len() > 1 {
+                if ui.add(egui::Button::new("Hapus Scene").min_size(egui::vec2(135.0, 38.0))).clicked()
+                    && self.scenes.len() > 1 {
                     self.scenes.remove(self.active_scene);
                     if self.active_scene >= self.scenes.len() { self.active_scene = self.scenes.len() - 1; }
                     self.sel_source = 0;
@@ -1123,11 +1382,13 @@ impl eframe::App for App {
             });
             {
                 let sc = &mut self.scenes[self.active_scene];
-                ui.horizontal(|ui|{ ui.label(egui::RichText::new("Nama:").color(MUTED));
-                    ui.text_edit_singleline(&mut sc.name); });
+                ui.label(egui::RichText::new("Nama scene:").color(MUTED).size(13.0));
+                ui.add(egui::TextEdit::singleline(&mut sc.name).desired_width(ui.available_width()));
             }
-            section(ui,"SOURCE / LAYER");
-            ui.label(egui::RichText::new("Urutan = tumpukan layer, bawah ke atas.").size(11.0).color(MUTED));
+
+            section(ui, "3. SOURCE (yang ditangkap)");
+            ui.label(egui::RichText::new("Klik source untuk atur di panel kanan. Urutan = tumpukan layer.")
+                .size(12.0).color(MUTED));
             let n_src = self.scenes[self.active_scene].sources.len();
             if self.sel_source >= n_src && n_src > 0 { self.sel_source = n_src - 1; }
             for i in 0..n_src {
@@ -1135,196 +1396,300 @@ impl eframe::App for App {
                     let s = &self.scenes[self.active_scene].sources[i];
                     (s.name.clone(), s.kind.clone(), s.visible)
                 };
-                let icon = match kind.as_str() {
-                    "desktop"|"monitor" => "🖥", "window" => "🪟", "url" => "🌐",
-                    "image" => "🖼", "text" => "🔤", "camera" => "📷", _ => "▣",
-                };
-                ui.horizontal(|ui|{
-                    if ui.selectable_label(i == self.sel_source, format!("{icon} {name}")).clicked() {
+                ui.horizontal(|ui| {
+                    let fill = if i == self.sel_source { PINK } else { PANEL2 };
+                    let label = format!("{} - {}", kind_label(&kind), name);
+                    if ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).fill(fill)
+                        .min_size(egui::vec2(136.0, 42.0))).clicked() {
                         self.sel_source = i;
                     }
-                    if ui.button(if visible {"👁"} else {"🚫"}).on_hover_text("Tampil / sembunyi").clicked() {
+                    let eye = if visible { "ON" } else { "OFF" };
+                    if ui.add(egui::Button::new(eye)
+                        .fill(if visible { GREEN } else { PANEL2 })
+                        .min_size(egui::vec2(46.0, 42.0)))
+                        .on_hover_text("Tampil / sembunyi di live").clicked() {
                         self.scenes[self.active_scene].sources[i].visible = !visible;
                         save_scenes(&self.scenes, self.active_scene);
                     }
-                    if ui.button("↑").on_hover_text("Naik layer").clicked() && i + 1 < n_src {
+                    if ui.add(egui::Button::new("^").min_size(egui::vec2(30.0, 42.0)))
+                        .on_hover_text("Naik layer (lebih depan)").clicked() && i + 1 < n_src {
                         self.scenes[self.active_scene].sources.swap(i, i + 1);
                         self.sel_source = i + 1;
                         save_scenes(&self.scenes, self.active_scene);
                     }
-                    if ui.button("↓").on_hover_text("Turun layer").clicked() && i > 0 {
+                    if ui.add(egui::Button::new("v").min_size(egui::vec2(30.0, 42.0)))
+                        .on_hover_text("Turun layer (lebih belakang)").clicked() && i > 0 {
                         self.scenes[self.active_scene].sources.swap(i, i - 1);
                         self.sel_source = i - 1;
                         save_scenes(&self.scenes, self.active_scene);
                     }
                 });
             }
-            ui.horizontal_wrapped(|ui|{
-                for (kind, label) in [("desktop","+ Display"),("window","+ Window"),("url","+ Browser"),
-                                      ("image","+ Gambar"),("text","+ Teks"),("camera","+ Kamera")] {
-                    if ui.button(label).clicked() {
-                        self.scenes[self.active_scene].sources.push(Source::new(kind));
-                        self.sel_source = self.scenes[self.active_scene].sources.len() - 1;
-                        save_scenes(&self.scenes, self.active_scene);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Tambah source:").color(MUTED).size(13.0));
+            let adds = [("desktop", "Seluruh Layar"), ("monitor", "Display Pilihan"),
+                        ("window", "Window"), ("url", "Browser URL"),
+                        ("image", "Gambar"), ("text", "Teks"), ("camera", "Kamera")];
+            for pair in adds.chunks(2) {
+                ui.horizontal(|ui| {
+                    for (kind, label) in pair {
+                        if ui.add(egui::Button::new(format!("+ {label}"))
+                            .min_size(egui::vec2(135.0, 42.0))).clicked() {
+                            let mut src = Source::new(kind);
+                            if *kind == "monitor" {
+                                if let Some(rect) = self.monitors.first()
+                                    .and_then(|m| m.split_whitespace().nth(1)) {
+                                    src.path = rect.to_string();
+                                }
+                            }
+                            self.scenes[self.active_scene].sources.push(src);
+                            self.sel_source = self.scenes[self.active_scene].sources.len() - 1;
+                            self.preview_error.clear();
+                            save_scenes(&self.scenes, self.active_scene);
+                        }
                     }
-                }
+                });
+            }
+            let muat_label = if self.devices_loading { "Memuat daftar..." } else { "Muat Ulang Daftar Display/Window" };
+            if big_button(ui, muat_label, PANEL2).clicked() { self.refresh_devices(); }
+            ui.checkbox(&mut self.preview_on, "Preview nyala (mati otomatis saat live)");
+            if !self.show_log && ui.button("Tampilkan Log").clicked() { self.show_log = true; }
             });
-            if ui.button("↻ Muat display / window / audio / kamera").clicked(){self.refresh_devices();}
+        });
+
+        egui::SidePanel::right("kanan").exact_width(340.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(12.0)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("kananscroll").show(ui, |ui| {
+            let n_src = self.scenes[self.active_scene].sources.len();
             if n_src > 0 {
-                section(ui,"PROPERTI SOURCE");
+                section(ui, "PROPERTI SOURCE TERPILIH");
                 let wins = self.windows.clone();
                 let mons = self.monitors.clone();
                 let vdevs = self.video_devices.clone();
                 let src = &mut self.scenes[self.active_scene].sources[self.sel_source];
-                ui.horizontal(|ui|{ ui.label(egui::RichText::new("Nama:").color(MUTED));
-                    ui.text_edit_singleline(&mut src.name); });
+                ui.label(egui::RichText::new(format!("Jenis: {}", kind_label(&src.kind))).color(CYAN).strong());
+                ui.label(egui::RichText::new("Nama:").color(MUTED).size(13.0));
+                ui.add(egui::TextEdit::singleline(&mut src.name).desired_width(ui.available_width()));
                 ui.checkbox(&mut src.visible, "Tampil di live");
                 match src.kind.as_str() {
-                    "window" | "url" => {
-                        if src.kind == "url" {
-                            ui.label(egui::RichText::new("URL browser source:").color(MUTED));
-                            ui.text_edit_singleline(&mut src.url);
-                        }
-                        ui.label(egui::RichText::new("Judul window:").color(MUTED));
-                        ui.text_edit_singleline(&mut src.window);
-                        if !wins.is_empty() {
-                            egui::ComboBox::from_label("Pilih window").selected_text("daftar window").show_ui(ui,|ui|{
-                                for w in &wins { if ui.selectable_label(false,w).clicked(){ src.window = w.clone(); } }
+                    "desktop" => {
+                        ui.label(egui::RichText::new("Menangkap SELURUH layar utama. Kalau mau satu window saja, pakai source Window atau Browser.")
+                            .size(13.0).color(MUTED));
+                    }
+                    "window" => {
+                        ui.label(egui::RichText::new("Pilih window persis dari daftar (window harus terbuka, jangan minimize):")
+                            .size(13.0).color(MUTED));
+                        let cur = if src.window.is_empty() { "- belum dipilih -".to_string() } else { src.window.clone() };
+                        egui::ComboBox::from_id_salt("winpick").selected_text(cur)
+                            .width(ui.available_width()).show_ui(ui, |ui| {
+                                if wins.is_empty() {
+                                    ui.label("Daftar kosong. Klik Muat Ulang Daftar di panel kiri.");
+                                }
+                                for w in &wins {
+                                    if ui.selectable_label(src.window == *w, w).clicked() {
+                                        src.window = w.clone();
+                                    }
+                                }
                             });
-                        }
+                    }
+                    "url" => {
+                        ui.label(egui::RichText::new("URL yang dibuka di browser:").color(MUTED).size(13.0));
+                        ui.add(egui::TextEdit::singleline(&mut src.url).desired_width(ui.available_width()));
+                        ui.label(egui::RichText::new("Kata kunci judul window (kosong = otomatis):").color(MUTED).size(13.0));
+                        ui.add(egui::TextEdit::singleline(&mut src.window).desired_width(ui.available_width()));
+                        ui.label(egui::RichText::new("Saat GO LIVE, URL dibuka lalu window-nya dikunci persis. Yang ditangkap window itu saja, bukan seluruh layar.")
+                            .size(13.0).color(MUTED));
                     }
                     "monitor" => {
-                        if !mons.is_empty() {
-                            egui::ComboBox::from_label("Display").selected_text("pilih display").show_ui(ui,|ui|{
-                                for m in &mons { if ui.selectable_label(false,m).clicked(){
-                                    if let Some(b) = m.split_whitespace().nth(1) {
-                                        src.path = b.to_string();
-                                    } } }
+                        ui.label(egui::RichText::new("Pilih display/monitor:").color(MUTED).size(13.0));
+                        let cur = mons.iter().find(|m| m.split_whitespace().nth(1) == Some(src.path.as_str()))
+                            .cloned().unwrap_or_else(|| "- belum dipilih -".into());
+                        egui::ComboBox::from_id_salt("monpick").selected_text(cur)
+                            .width(ui.available_width()).show_ui(ui, |ui| {
+                                if mons.is_empty() {
+                                    ui.label("Daftar kosong. Klik Muat Ulang Daftar di panel kiri.");
+                                }
+                                for m in &mons {
+                                    if ui.selectable_label(false, m).clicked() {
+                                        if let Some(rect) = m.split_whitespace().nth(1) {
+                                            src.path = rect.to_string();
+                                        }
+                                    }
+                                }
                             });
-                        } else { ui.label(egui::RichText::new("Klik ↻ Muat dulu.").size(11.0).color(MUTED)); }
                     }
                     "image" => {
-                        ui.label(egui::RichText::new("Path gambar (PNG/JPG):").color(MUTED));
-                        ui.text_edit_singleline(&mut src.path);
-                        ui.label(egui::RichText::new("Contoh: C:\\Users\\kamu\\Pictures\\logo.png").size(11.0).color(MUTED));
+                        ui.label(egui::RichText::new("Path gambar (PNG/JPG):").color(MUTED).size(13.0));
+                        ui.add(egui::TextEdit::singleline(&mut src.path).desired_width(ui.available_width()));
+                        ui.label(egui::RichText::new("Contoh: C:\\Users\\kamu\\Pictures\\logo.png").size(12.0).color(MUTED));
                     }
                     "text" => {
-                        ui.label(egui::RichText::new("Isi teks:").color(MUTED));
-                        ui.text_edit_singleline(&mut src.text);
+                        ui.label(egui::RichText::new("Isi teks:").color(MUTED).size(13.0));
+                        ui.add(egui::TextEdit::singleline(&mut src.text).desired_width(ui.available_width()));
                     }
                     "camera" => {
-                        ui.label(egui::RichText::new("Device kamera:").color(MUTED));
-                        ui.text_edit_singleline(&mut src.device);
-                        if !vdevs.is_empty() {
-                            egui::ComboBox::from_label("Kamera").selected_text("pilih kamera").show_ui(ui,|ui|{
-                                for d in &vdevs { if ui.selectable_label(false,d).clicked(){ src.device = d.clone(); } }
+                        ui.label(egui::RichText::new("Pilih kamera:").color(MUTED).size(13.0));
+                        let cur = if src.device.is_empty() { "- belum dipilih -".to_string() } else { src.device.clone() };
+                        egui::ComboBox::from_id_salt("campick").selected_text(cur)
+                            .width(ui.available_width()).show_ui(ui, |ui| {
+                                if vdevs.is_empty() {
+                                    ui.label("Daftar kosong. Klik Muat Ulang Daftar di panel kiri.");
+                                }
+                                for d in &vdevs {
+                                    if ui.selectable_label(src.device == *d, d).clicked() {
+                                        src.device = d.clone();
+                                    }
+                                }
                             });
-                        } else { ui.label(egui::RichText::new("Klik ↻ Muat untuk daftar kamera.").size(11.0).color(MUTED)); }
                     }
                     _ => {}
                 }
-                ui.label(egui::RichText::new("Posisi & ukuran (% canvas):").color(MUTED));
-                ui.add(egui::Slider::new(&mut src.x, 0..=95).text("X"));
-                ui.add(egui::Slider::new(&mut src.y, 0..=95).text("Y"));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Posisi & ukuran di canvas (%):").color(MUTED).size(13.0));
+                ui.add(egui::Slider::new(&mut src.x, 0..=95).text("X kiri"));
+                ui.add(egui::Slider::new(&mut src.y, 0..=95).text("Y atas"));
                 ui.add(egui::Slider::new(&mut src.w, 5..=100).text("Lebar"));
                 ui.add(egui::Slider::new(&mut src.h, 5..=100).text("Tinggi"));
-                if ui.button("🗑 Hapus source ini").clicked() {
-                    self.scenes[self.active_scene].sources.remove(self.sel_source);
-                    self.sel_source = 0;
+                if ui.button("Penuhi Canvas (0,0,100,100)").clicked() {
+                    src.x = 0; src.y = 0; src.w = 100; src.h = 100;
                 }
-                if ui.button("💾 Simpan scene").clicked() {
-                    save_scenes(&self.scenes, self.active_scene);
-                    self.log.push("Scene tersimpan.".into());
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Simpan Scene").min_size(egui::vec2(150.0, 40.0))).clicked() {
+                        save_scenes(&self.scenes, self.active_scene);
+                        self.preview_error.clear();
+                        self.log.push("Scene tersimpan.".into());
+                    }
+                    if ui.add(egui::Button::new("Hapus Source").min_size(egui::vec2(150.0, 40.0))).clicked() {
+                        self.scenes[self.active_scene].sources.remove(self.sel_source);
+                        self.sel_source = 0;
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
+                });
+            }
+
+            section(ui, "PENGATURAN LIVE");
+            ui.label(egui::RichText::new("Judul live:").color(MUTED).size(13.0));
+            let mut v = get(&self.cfg, "title", "");
+            if ui.add(egui::TextEdit::singleline(&mut v).desired_width(ui.available_width())).changed() {
+                self.cfg.insert("title".into(), v);
+            }
+            combo(ui, "Resolusi:", &mut self.cfg, "res",
+                &[("720x1280", "720x1280 portrait"), ("1080x1920", "1080x1920 portrait"),
+                  ("1280x720", "1280x720 landscape"), ("1920x1080", "1920x1080 landscape"),
+                  ("540x960", "540x960 hemat")]);
+            if let Some(r) = self.cfg.get("res").cloned() {
+                if let Some((w, h)) = r.split_once('x') {
+                    self.cfg.insert("width".into(), w.into());
+                    self.cfg.insert("height".into(), h.into());
                 }
             }
-            ui.checkbox(&mut self.preview_on,"Preview scene (mati saat live)");
-            });
-        });
-        // ---- panel kanan: pengaturan + chat ----
-        egui::SidePanel::right("kontrol").exact_width(300.0)
-            .frame(egui::Frame::none().fill(BG).inner_margin(10.0)).show(ctx,|ui|{
-            egui::ScrollArea::vertical().show(ui,|ui|{
-            section(ui,"PENGATURAN LIVE");
-            ui.label(egui::RichText::new("Judul live:").color(MUTED));
-            let mut v=get(&self.cfg,"title","");
-            if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("title".into(),v);}
-            combo(ui,"Resolusi:",&mut self.cfg,"res",&[("720x1280","720×1280 portrait"),("1080x1920","1080×1920 portrait"),("1280x720","1280×720 landscape"),("1920x1080","1920×1080 landscape"),("540x960","540×960 hemat")]);
-            if let Some(r)=self.cfg.get("res").cloned(){ if let Some((w,h))=r.split_once('x'){
-                self.cfg.insert("width".into(),w.into()); self.cfg.insert("height".into(),h.into()); } }
-            combo(ui,"FPS:",&mut self.cfg,"fps",&[("24","24"),("30","30"),("60","60")]);
-            combo(ui,"Bitrate:",&mut self.cfg,"bitrate",&[("1500k","1500 kbps hemat"),("2500k","2500 kbps"),("4000k","4000 kbps"),("6000k","6000 kbps")]);
-            combo(ui,"Encoder:",&mut self.cfg,"encoder",&[("h264_qsv","QuickSync (ringan)"),("libx264","libx264 CPU")]);
-            section(ui,"AUDIO MIXER");
+            combo(ui, "FPS:", &mut self.cfg, "fps", &[("24", "24"), ("30", "30"), ("60", "60")]);
+            combo(ui, "Bitrate:", &mut self.cfg, "bitrate",
+                &[("1500k", "1500 kbps hemat"), ("2500k", "2500 kbps"),
+                  ("4000k", "4000 kbps"), ("6000k", "6000 kbps")]);
+            combo(ui, "Encoder:", &mut self.cfg, "encoder",
+                &[("h264_qsv", "QuickSync (ringan, Intel)"), ("libx264", "libx264 (CPU)")]);
+
+            section(ui, "AUDIO MIXER");
             for (label, key_on, key_dev, key_vol) in [
-                ("🎤 Microphone","mic_on","mic_device","mic_vol"),
-                ("🔊 Suara desktop","desk_on","desk_device","desk_vol"),
+                ("Microphone", "mic_on", "mic_device", "mic_vol"),
+                ("Suara Desktop", "desk_on", "desk_device", "desk_vol"),
             ] {
-                let mut on = get(&self.cfg,key_on,"0")=="1";
-                if ui.checkbox(&mut on,label).changed() {
-                    self.cfg.insert(key_on.into(), if on {"1".into()} else {"0".into()});
+                let mut on = get(&self.cfg, key_on, "0") == "1";
+                if ui.checkbox(&mut on, label).changed() {
+                    self.cfg.insert(key_on.into(), if on { "1".into() } else { "0".into() });
                 }
                 if on {
-                    let devs=self.audio_devices.clone();
-                    egui::ComboBox::from_id_salt(key_dev).selected_text(get(&self.cfg,key_dev,"pilih device (↻ Muat dulu)")).show_ui(ui,|ui|{
-                        for d in &devs{ if ui.selectable_label(false,d).clicked(){self.cfg.insert(key_dev.into(),d.clone());} }
-                    });
-                    let mut vol: i32 = get(&self.cfg,key_vol,"100").parse().unwrap_or(100);
-                    if ui.add(egui::Slider::new(&mut vol,0..=150).text("Volume %")).changed() {
-                        self.cfg.insert(key_vol.into(),vol.to_string());
+                    let devs = self.audio_devices.clone();
+                    egui::ComboBox::from_id_salt(key_dev)
+                        .selected_text(get(&self.cfg, key_dev, "pilih device"))
+                        .width(ui.available_width()).show_ui(ui, |ui| {
+                            if devs.is_empty() { ui.label("Klik Muat Ulang Daftar di panel kiri."); }
+                            for d in &devs {
+                                if ui.selectable_label(false, d).clicked() {
+                                    self.cfg.insert(key_dev.into(), d.clone());
+                                }
+                            }
+                        });
+                    let mut vol: i32 = get(&self.cfg, key_vol, "100").parse().unwrap_or(100);
+                    if ui.add(egui::Slider::new(&mut vol, 0..=150).text("Volume %")).changed() {
+                        self.cfg.insert(key_vol.into(), vol.to_string());
                     }
                 }
             }
-            ui.label(egui::RichText::new("Mic + desktop dicampur (amix). Suara desktop butuh device loopback (Stereo Mix / virtual-audio-capturer). Keduanya mati = silent.")
-                .size(11.0).color(MUTED));
-            if ui.button("💾 Simpan config").clicked(){self.save_cfg();self.log.push("Config tersimpan.".into());}
-            section(ui,"CHAT & GIFT");
-            egui::Frame::none().fill(PANEL).inner_margin(10.0).rounding(8.0).show(ui,|ui|{
+            ui.label(egui::RichText::new("Mic + desktop dicampur. Suara desktop butuh device loopback (Stereo Mix). Keduanya mati = silent.")
+                .size(12.0).color(MUTED));
+            if big_button(ui, "Simpan Config", PANEL2).clicked() {
+                self.save_cfg();
+                self.log.push("Config tersimpan.".into());
+            }
+
+            section(ui, "STATUS");
+            egui::Frame::none().fill(PANEL).inner_margin(12.0).rounding(8.0).show(ui, |ui| {
                 if live {
-                    ui.label(egui::RichText::new("● Live berjalan").color(PINK).strong());
-                    if !self.stats.is_empty(){ ui.label(&self.stats); }
+                    ui.label(egui::RichText::new("Live berjalan").color(PINK).strong().size(16.0));
+                    if !self.stats.is_empty() { ui.label(&self.stats); }
+                } else if let Some(err) = &validation {
+                    ui.label(egui::RichText::new("Belum siap live:").color(PINK).strong());
+                    ui.label(egui::RichText::new(err).size(13.0));
                 } else {
-                    ui.label(egui::RichText::new("Belum live.").color(MUTED));
+                    ui.label(egui::RichText::new("Siap. Klik GO LIVE di kanan atas.").color(GREEN).strong());
                 }
-                ui.label(egui::RichText::new("Feed chat/gift penuh belum ada di versi ini. Statistik penonton & like tampil di sini saat live. Untuk live interaktif (Kebon Duren), chat/gift dibaca server Kebon Duren sendiri.")
-                    .size(11.0).color(MUTED));
             });
-            section(ui,"TENTANG");
-            ui.label(egui::RichText::new("TikTok Studio Lite versi Rust: satu exe ±4 MB, tanpa Electron, encode QuickSync. Bukan aplikasi resmi TikTok, pakai dengan risiko akun sendiri.")
-                    .size(11.0).color(MUTED));
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Dibuat oleh Moga · github.com/mochmaulana347").size(11.0).color(CYAN).strong());
-                ui.label(egui::RichText::new("Telegram @wolfzix · TikTok @schvir")
-                .size(11.0).color(MUTED));
+            section(ui, "TENTANG");
+            ui.label(egui::RichText::new("TikTok Studio Lite versi Rust: satu exe, tanpa Electron, encode QuickSync. Bukan aplikasi resmi TikTok, pakai dengan risiko akun sendiri.")
+                .size(12.0).color(MUTED));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Dibuat oleh Moga - github.com/mochmaulana347").size(12.0).color(CYAN).strong());
+            ui.label(egui::RichText::new("Telegram @wolfzix - TikTok @schvir").size(12.0).color(MUTED));
             });
         });
-        // ---- preview tengah ----
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(10,11,18)).inner_margin(12.0)).show(ctx,|ui|{
-            let avail=ui.available_size();
-            let ph=(avail.y-64.0).max(200.0); let pw=(ph*9.0/16.0).min(avail.x-8.0);
-            ui.vertical_centered(|ui|{
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(10, 11, 18)).inner_margin(14.0)).show(ctx, |ui| {
+            let avail = ui.available_size();
+            let cw: f32 = get(&self.cfg, "width", "720").parse().unwrap_or(720.0);
+            let ch: f32 = get(&self.cfg, "height", "1280").parse().unwrap_or(1280.0);
+            let aspect = cw / ch.max(1.0);
+            let mut ph = (avail.y - 92.0).max(180.0);
+            let mut pw = ph * aspect;
+            if pw > avail.x - 8.0 { pw = avail.x - 8.0; ph = pw / aspect; }
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("PREVIEW - ini persis yang dikirim ke live")
+                    .color(MUTED).size(13.0).strong());
+                ui.add_space(6.0);
                 egui::Frame::none().fill(egui::Color32::BLACK).rounding(10.0)
-                    .stroke(egui::Stroke::new(1.0, if live {PINK} else {PANEL2})).show(ui,|ui|{
-                    ui.set_min_size(egui::vec2(pw,ph));
-                    if let Some(tex)=&self.preview_tex {
-                        ui.image((tex.id(),egui::vec2(pw,ph)));
+                    .stroke(egui::Stroke::new(2.0_f32, if live { PINK } else { PANEL2 })).show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(pw, ph));
+                    if let Some(tex) = &self.preview_tex {
+                        ui.image((tex.id(), egui::vec2(pw, ph)));
                     } else {
-                        ui.allocate_ui(egui::vec2(pw,ph),|ui|{
-                            ui.centered_and_justified(|ui|{
-                                ui.label(egui::RichText::new(if self.preview_on {"Memuat preview scene…\n(butuh ffmpeg.exe di sebelah exe)"} else {"Preview mati"})
-                                    .color(MUTED).size(13.0));
+                        ui.allocate_ui(egui::vec2(pw, ph), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                let msg = if !self.preview_on {
+                                    "Preview mati".to_string()
+                                } else if !self.preview_error.is_empty() {
+                                    format!("Preview belum bisa:\n{}", self.preview_error)
+                                } else {
+                                    "Memuat preview...\n(butuh ffmpeg.exe di sebelah exe)".to_string()
+                                };
+                                ui.label(egui::RichText::new(msg).color(MUTED).size(14.0));
                             });
                         });
                     }
                 });
-                ui.add_space(6.0);
-                let cap_label=self.scenes[self.active_scene].name.clone();
-                ui.label(egui::RichText::new(format!("Scene: {cap_label} ({} layer) · {}×{} · {} fps · {} · {}",
-                    self.scenes[self.active_scene].sources.iter().filter(|x|x.visible).count(),
-                    get(&self.cfg,"width","720"),get(&self.cfg,"height","1280"),
-                    get(&self.cfg,"fps","30"),get(&self.cfg,"bitrate","2500k"),
-                    if get(&self.cfg,"encoder","h264_qsv")=="h264_qsv" {"QuickSync"} else {"libx264"}))
-                    .color(MUTED).size(12.0));
+                ui.add_space(8.0);
+                if !self.preview_error.is_empty() && self.preview_tex.is_some() {
+                    ui.label(egui::RichText::new(format!("Preview terakhir gagal: {}", self.preview_error))
+                        .color(PINK).size(13.0));
+                }
+                let cap = self.scenes[self.active_scene].name.clone();
+                ui.label(egui::RichText::new(format!("Scene: {cap} ({} source tampil) - {}x{} - {} fps - {} - {}",
+                    self.scenes[self.active_scene].sources.iter().filter(|x| x.visible).count(),
+                    get(&self.cfg, "width", "720"), get(&self.cfg, "height", "1280"),
+                    get(&self.cfg, "fps", "30"), get(&self.cfg, "bitrate", "2500k"),
+                    if get(&self.cfg, "encoder", "h264_qsv") == "h264_qsv" { "QuickSync" } else { "libx264" }))
+                    .color(MUTED).size(13.0));
             });
         });
     }
@@ -1364,7 +1729,8 @@ fn main() {
         _ => {
             let options = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([1280.0, 800.0])
+                    .with_inner_size([1440.0, 900.0])
+                    .with_min_inner_size([1150.0, 720.0])
                     .with_title("TikTok Studio Lite — Rust"),
                 ..Default::default()
             };
@@ -1411,5 +1777,52 @@ mod tests {
     fn secret_inject() {
         let u = inject_client_secret("https://www.tiktok.com/passport/qrcode/?next_url=https%3A%2F%2Fwww.tiktok.com%2F", "ABCD1234");
         assert!(percent_decode(&u).contains("client_secret=ABCD1234"));
+    }
+
+    #[test]
+    fn window_source_never_desktop() {
+        let cfg = HashMap::new();
+        let mut w = Source::new("window");
+        w.window = "Kebon Duren Live - Brave".into();
+        let scene = Scene { name: "W".into(), sources: vec![w] };
+        let a = build_args_scene(&cfg, &scene, "rtmp://x/live", false);
+        assert!(a.iter().any(|x| x == "title=Kebon Duren Live - Brave"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "desktop"), "window source bocor ke desktop: {a:?}");
+        // window belum dipilih: gagal keras, bukan desktop
+        let scene2 = Scene { name: "W2".into(), sources: vec![Source::new("window")] };
+        let a2 = build_args_scene(&cfg, &scene2, "rtmp://x/live", false);
+        assert!(!a2.iter().any(|x| x == "desktop"), "{a2:?}");
+        assert!(a2.iter().any(|x| x.contains("__WINDOW_BELUM_DIPILIH__")));
+    }
+    #[test]
+    fn monitor_source_uses_rect() {
+        let cfg = HashMap::new();
+        let mut m = Source::new("monitor");
+        m.path = "1920,0,1280,720".into();
+        let scene = Scene { name: "M".into(), sources: vec![m] };
+        let a = build_args_scene(&cfg, &scene, "rtmp://x/live", false).join(" ");
+        assert!(a.contains("-offset_x 1920") && a.contains("-video_size 1280x720"), "{a}");
+    }
+    #[test]
+    fn no_desktop_fallback_attempts() {
+        let mut w = Source::new("window");
+        w.window = "Judul Persis".into();
+        let scene = Scene { name: "Hanya Window".into(), sources: vec![w] };
+        let attempts = push_attempts(&scene, &["rtmp://x/1".into(), "rtmp://x/2".into()]);
+        assert_eq!(attempts.len(), 4);
+        for (_, sc, _, _) in &attempts {
+            assert_eq!(sc.sources.len(), 1);
+            assert_eq!(sc.sources[0].kind, "window", "fallback desktop bocor");
+        }
+    }
+    #[test]
+    fn match_title_exact() {
+        let wins = vec!["Kebon Duren Live - Brave".to_string(),
+                        "TikTok Studio Lite - Rust".to_string()];
+        assert_eq!(match_window_title(&wins, "Kebon").unwrap(), "Kebon Duren Live - Brave");
+        assert_eq!(match_window_title(&wins, "tiktok studio lite - rust").unwrap(),
+                   "TikTok Studio Lite - Rust");
+        assert!(match_window_title(&wins, "tidak ada").is_none());
+        assert!(match_window_title(&wins, "").is_none());
     }
 }

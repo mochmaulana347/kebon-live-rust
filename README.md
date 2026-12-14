@@ -1,9 +1,8 @@
 # TikTok Studio Lite — versi Rust
 
 Alat live TikTok paling ringan buat laptop kentang: **satu exe ±4 MB, Rust
-murni, tanpa Electron**, encode QuickSync. UI-nya meniru TikTok LIVE Studio
-(header kontrol live, panel source, preview scene, pengaturan, chat,
-statistik) tapi jauh lebih ringan — cocok untuk laptop lama seperti
+murni, tanpa Electron**, encode QuickSync. UI-nya layout OBS Lite yang jelas: kiri Akun/Scene/Source, tengah
+Preview besar, kanan Properti/Pengaturan/Audio, tombol besar tapi jauh lebih ringan — cocok untuk laptop lama seperti
 ThinkPad T480.
 
 > **Penting:** ini **bukan aplikasi resmi TikTok** dan tidak berafiliasi
@@ -29,9 +28,11 @@ Telegram **@wolfzix** · TikTok **@schvir**
 - **Pengaturan live**: judul, resolusi portrait/landscape/hemat, FPS,
   bitrate, encoder QuickSync/libx264, audio silent/mic/desktop-loopback.
 - **Statistik** durasi live, penonton, dan like.
-- **Fallback otomatis**: kandidat push URL, window/desktop, QuickSync/
-  libx264 dicoba berurutan tanpa menutup room; error ffmpeg diterjemahkan
-  ke bahasa Indonesia di log.
+- **Source persis, tanpa fallback diam-diam** (v1.3.0): window/browser
+  dikunci ke judul window persis sebelum room dibuat. Kalau source tidak
+  ketemu, GO LIVE batal dengan alasan jelas — tidak tiba-tiba merekam
+  seluruh layar. Fallback hanya encoder QuickSync/libx264 dan kandidat
+  push URL, scene-nya tetap scene pilihanmu.
 - **Tanpa Studio resmi**: tidak menjalankan Electron/MediaSDK TikTok.
 
 ## Cara install
