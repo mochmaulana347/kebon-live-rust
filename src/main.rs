@@ -513,34 +513,97 @@ fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<Strin
     a
 }
 
-fn spawn_ffmpeg(cfg: &HashMap<String, String>, push: &str, log: &dyn Fn(String)) -> Option<Child> {
-    // push_url dipakai utuh (ada query token), jangan dipecah di '/'.
+fn classify_ffmpeg(lines: &[String]) -> String {
+    let j = lines.join("\n").to_lowercase();
+    if j.contains("failed to find") && j.contains("window") || j.contains("could not find window") || j.contains("can't find window") {
+        "jendela dengan judul itu tidak ketemu (buka Kebon Duren di browser, judul tab harus mengandung teks di kolom Jendela)".into()
+    } else if j.contains("unknown encoder") || j.contains("encoder") && (j.contains("not found") || j.contains("error initializing") || j.contains("invalid argument")) && j.contains("qsv") {
+        "encoder QuickSync (h264_qsv) gagal di laptop ini".into()
+    } else if j.contains("connection refused") || j.contains("connection reset") || j.contains("failed to connect") || j.contains("403") || j.contains("404") {
+        "RTMP ditolak/putus dari server TikTok".into()
+    } else if j.contains("no such file") || j.contains("not found") {
+        "file/program tidak ketemu (cek ffmpeg.exe di sebelah exe ini)".into()
+    } else if let Some(l) = lines.iter().rev().find(|l| {
+        let x=l.to_lowercase(); x.contains("error") || x.contains("failed") || x.contains("invalid")
+    }) {
+        format!("ffmpeg: {}", &l[..l.len().min(180)])
+    } else { "ffmpeg berhenti tanpa pesan error jelas".into() }
+}
+
+// Jalankan ffmpeg, stderr ditangkap ke log GUI (ringkas) + buffer alasan.
+// Return (exit_ok, detik_berjalan, baris_stderr_terakhir)
+fn run_ffmpeg_once(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String),
+                   live_pid: &Arc<Mutex<Option<u32>>>) -> (bool, u64, Vec<String>) {
     let args = build_args(cfg, push, "");
     let mut cmd = Command::new(find_ffmpeg());
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let Some(err) = child.stderr.take() {
-                let tx_log: Vec<String> = Vec::new();
-                drop(tx_log);
-                std::thread::spawn(move || {
-                    for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        if line.contains("frame=") || line.contains("error") || line.contains("Error") {
-                            eprintln!("[ffmpeg] {line}");
-                        }
-                    }
-                });
-            }
-            log("ffmpeg jalan, push RTMP...".into());
-            Some(child)
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log(format!("ffmpeg.exe tidak ketemu ({e}). Taruh ffmpeg.exe di sebelah exe ini, lalu Go Live lagi."));
+            return (false, 0, vec![format!("spawn gagal: {e}")]);
         }
-        Err(e) => { log(format!("ffmpeg tidak ketemu ({e}). Taruh ffmpeg.exe di sebelah exe ini.")); None }
+    };
+    *live_pid.lock().unwrap() = Some(child.id());
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reader = child.stderr.take().map(|err| {
+        let lines = lines.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let low = line.to_lowercase();
+                if low.contains("frame=") || low.contains("size=") && low.contains("time=") { continue; }
+                let mut v = lines.lock().unwrap();
+                v.push(line);
+                if v.len() > 40 { v.remove(0); }
+            }
+        })
+    });
+    let t0 = std::time::Instant::now();
+    let status = child.wait();
+    let secs = t0.elapsed().as_secs();
+    if let Some(r) = reader { let _ = r.join(); }
+    *live_pid.lock().unwrap() = None;
+    let lines = lines.lock().unwrap().clone();
+    // Tampilkan baris penting saja ke log GUI
+    for l in lines.iter().filter(|l| {
+        let x=l.to_lowercase();
+        x.contains("error")||x.contains("failed")||x.contains("invalid")||x.contains("could not")||x.contains("unknown")
+    }).take(4) { log(format!("[ffmpeg] {}", &l[..l.len().min(200)])); }
+    (status.map(|s| s.success()).unwrap_or(false), secs, lines)
+}
+
+// Push dengan fallback berurutan. Room TIDAK ditutup selama retry;
+// hanya berhenti kalau user Stop atau semua cara gagal.
+fn run_push(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String),
+            stop: &Arc<AtomicBool>, live_pid: &Arc<Mutex<Option<u32>>>) {
+    let window = get(cfg, "window", "");
+    let mut attempts: Vec<(String,String,String)> = Vec::new(); // (label, window, encoder)
+    if !window.is_empty() {
+        attempts.push((format!("jendela '{window}' + QuickSync"), window.clone(), "h264_qsv".into()));
+        attempts.push((format!("jendela '{window}' + libx264"), window.clone(), "libx264".into()));
     }
+    attempts.push(("seluruh desktop + QuickSync".into(), String::new(), "h264_qsv".into()));
+    attempts.push(("seluruh desktop + libx264".into(), String::new(), "libx264".into()));
+    for (i,(label,win,enc)) in attempts.iter().enumerate() {
+        if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
+        let mut c = cfg.clone();
+        c.insert("window".into(), win.clone());
+        c.insert("encoder".into(), enc.clone());
+        log(format!("Push cara {}: {label}...", i+1));
+        let (ok, secs, lines) = run_ffmpeg_once(&c, push, log, live_pid);
+        if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
+        if secs >= 20 {
+            // Sempat live cukup lama lalu putus: jangan ganti cara diam-diam
+            log(format!("ffmpeg berhenti setelah {secs} detik. Penyebab: {}. Room ditutup; Go Live lagi untuk live ulang.", classify_ffmpeg(&lines)));
+            return;
+        }
+        log(format!("Cara {} gagal cepat ({secs} detik): {}.{}", i+1, classify_ffmpeg(&lines),
+            if i+1 < attempts.len() { " Coba cara berikutnya, room tetap terbuka..." } else { "" }));
+        let _ = ok;
+    }
+    log("Semua cara push gagal. Room ditutup. Perbaiki penyebab di log di atas lalu Go Live lagi.".into());
 }
 
 // ---------- GUI ----------
@@ -655,13 +718,8 @@ impl App {
                     if !stop2.load(Ordering::SeqCst) { ping_anchor(&r2, &s2, "2", &log2); }
                 }
             });
-            if let Some(mut child) = spawn_ffmpeg(&cfg, &push, &log) {
-                *live_pid.lock().unwrap() = Some(child.id());
-                let _ = tx.send(Msg::LivePid(Some(child.id())));
-                let _ = child.wait();
-                *live_pid.lock().unwrap() = None;
-                let _ = tx.send(Msg::LivePid(None));
-            }
+            run_push(&cfg, &push, &log, &stop_flag, &live_pid);
+            let _ = tx.send(Msg::LivePid(None));
             stop_flag.store(true, Ordering::SeqCst);
             ping_anchor(&room, &stream, "4", &log);
             log("Live selesai, room ditutup.".into());
@@ -748,9 +806,7 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     ping_anchor(&r2, &s2, "2", &|s| println!("{s}"));
                 });
-                if let Some(mut child) = spawn_ffmpeg(&cfg, &push, &print) {
-                    let _ = child.wait();
-                }
+                run_push(&cfg, &push, &print, &Arc::new(AtomicBool::new(false)), &Arc::new(Mutex::new(None)));
                 ping_anchor(&room, &stream, "4", &print);
             }
         }
