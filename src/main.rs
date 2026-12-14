@@ -511,54 +511,211 @@ fn ping_anchor(room: &str, stream: &str, status: &str, log: &dyn Fn(String)) {
     log(format!("ping {status}: {}", &resp[..resp.len().min(160)]));
 }
 
-fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<String> {
-    let window = get(cfg, "window", "");
-    let capture = get(cfg, "capture", "desktop");
-    let audio_mode = get(cfg, "audio_mode", "silent");
-    let audio = get(cfg, "audio", "");
+// ---------- Scene & source layer (konsep OBS Lite) ----------
+#[derive(Clone)]
+struct Source {
+    kind: String, name: String, visible: bool,
+    x: i32, y: i32, w: i32, h: i32, // persen canvas
+    text: String, path: String, window: String, url: String, device: String,
+}
+impl Source {
+    fn new(kind: &str) -> Self {
+        let name = match kind {
+            "desktop" => "Display Capture", "monitor" => "Display Pilihan",
+            "window" => "Window Capture", "url" => "Browser Source",
+            "image" => "Gambar", "text" => "Teks", "camera" => "Kamera",
+            _ => "Source",
+        }.to_string();
+        Self { kind: kind.into(), name, visible: true, x: 0, y: 0, w: 100, h: 100,
+            text: "Teks live".into(), path: String::new(), window: String::new(),
+            url: "http://127.0.0.1:8770".into(), device: String::new() }
+    }
+}
+#[derive(Clone)]
+struct Scene { name: String, sources: Vec<Source> }
+
+static CURRENT_SCENE: Mutex<Option<Scene>> = Mutex::new(None);
+fn set_current_scene(s: Scene) { *CURRENT_SCENE.lock().unwrap() = Some(s); }
+fn current_scene(cfg: &HashMap<String,String>) -> Scene {
+    if let Some(s) = CURRENT_SCENE.lock().unwrap().clone() { return s; }
+    // fallback kompatibilitas config lama
+    let mut src = Source::new(&get(cfg, "capture", "desktop"));
+    src.window = get(cfg, "window", "");
+    src.url = get(cfg, "url", "");
+    Scene { name: "Scene 1".into(), sources: vec![src] }
+}
+fn clean_field(s: &str) -> String { s.replace(['|', '\n', '\r'], " ") }
+fn save_scenes(scenes: &[Scene], active: usize) {
+    let mut t = format!("ACTIVE|{active}\n");
+    for sc in scenes {
+        t.push_str(&format!("SCENE|{}\n", clean_field(&sc.name)));
+        for s in &sc.sources {
+            t.push_str(&format!("SRC|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                s.kind, clean_field(&s.name), if s.visible {1} else {0},
+                s.x, s.y, s.w, s.h, clean_field(&s.text), clean_field(&s.path),
+                clean_field(&s.window), clean_field(&s.url), clean_field(&s.device)));
+        }
+    }
+    let _ = std::fs::write(exe_dir().join("scenes.txt"), t);
+}
+fn load_scenes() -> (Vec<Scene>, usize) {
+    let mut scenes: Vec<Scene> = Vec::new();
+    let mut active = 0usize;
+    if let Ok(text) = std::fs::read_to_string(exe_dir().join("scenes.txt")) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('|').collect();
+            match f.first().copied() {
+                Some("ACTIVE") => active = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+                Some("SCENE") => scenes.push(Scene { name: f.get(1).unwrap_or(&"Scene").to_string(), sources: Vec::new() }),
+                Some("SRC") if f.len() >= 13 => {
+                    if let Some(sc) = scenes.last_mut() {
+                        let num = |i: usize, d: i32| f.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+                        sc.sources.push(Source {
+                            kind: f[1].into(), name: f[2].into(), visible: f[3] == "1",
+                            x: num(4,0), y: num(5,0), w: num(6,100), h: num(7,100),
+                            text: f[8].into(), path: f[9].into(), window: f[10].into(),
+                            url: f[11].into(), device: f[12].into(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if scenes.is_empty() {
+        scenes.push(Scene { name: "Scene Utama".into(), sources: vec![Source::new("desktop")] });
+        scenes.push(Scene { name: "Scene Browser".into(), sources: vec![Source::new("url")] });
+    }
+    if active >= scenes.len() { active = 0; }
+    (scenes, active)
+}
+fn escape_drawtext(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'").replace(':', "\\:").replace('%', "\\%")
+}
+
+// Bangun argumen ffmpeg dari scene: semua source visual jadi input,
+// dikomposit filter_complex overlay sesuai urutan layer (bawah -> atas),
+// teks via drawtext, audio mixer mic+desktop via volume+amix.
+fn build_args_scene(cfg: &HashMap<String,String>, scene: &Scene, rtmp: &str, preview: bool) -> Vec<String> {
+    let fps = get(cfg, "fps", "30");
+    let (ow, oh): (i32, i32) = if preview { (360, 640) } else {
+        (get(cfg,"width","720").parse().unwrap_or(720), get(cfg,"height","1280").parse().unwrap_or(1280))
+    };
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(),
+        if preview {"error".into()} else {"info".into()}];
+    // input 0: canvas hitam
+    a.extend(["-f".into(), "lavfi".into(), "-i".into(),
+        format!("color=c=black:s={ow}x{oh}:r={fps}")]);
+    let mut filters: Vec<String> = vec![format!("[0:v]setsar=1,format=yuv420p[base0]")];
+    let mut base = "base0".to_string();
+    let mut input_idx = 1usize;
+    for (si, s) in scene.sources.iter().enumerate() {
+        if !s.visible { continue; }
+        let sw = (ow * s.w.clamp(5,100) / 100).max(16);
+        let sh = (oh * s.h.clamp(5,100) / 100).max(16);
+        let sx = ow * s.x.clamp(0,95) / 100;
+        let sy = oh * s.y.clamp(0,95) / 100;
+        if s.kind == "text" {
+            let fs = (oh / 28).max(14);
+            filters.push(format!(
+                "[{base}]drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='{}':fontsize={fs}:fontcolor=white:borderw=2:bordercolor=black:x={sx}:y={sy}[base{}]",
+                escape_drawtext(&s.text), si + 1));
+            base = format!("base{}", si + 1);
+            continue;
+        }
+        match s.kind.as_str() {
+            "image" => {
+                if s.path.is_empty() { continue; }
+                a.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.clone(),
+                          "-i".into(), s.path.clone()]);
+            }
+            "camera" => {
+                if s.device.is_empty() { continue; }
+                a.extend(["-f".into(), "dshow".into(), "-framerate".into(), fps.clone(),
+                          "-i".into(), format!("video={}", s.device)]);
+            }
+            "monitor" => {
+                a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
+                          "-draw_mouse".into(), "0".into()]);
+                let m = if s.path.contains(',') { s.path.clone() } else { get(cfg, "monitor", "0,0,1920,1080") };
+                let p: Vec<&str> = m.split(',').collect();
+                if p.len() == 4 {
+                    a.extend(["-offset_x".into(), p[0].into(), "-offset_y".into(), p[1].into(),
+                              "-video_size".into(), format!("{}x{}", p[2], p[3])]);
+                }
+                a.extend(["-i".into(), "desktop".into()]);
+            }
+            "window" | "url" => {
+                a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
+                          "-draw_mouse".into(), "0".into(), "-i".into(),
+                          if s.window.is_empty() { "desktop".into() } else { format!("title={}", s.window) }]);
+            }
+            _ => {
+                a.extend(["-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(),
+                          "-draw_mouse".into(), "0".into(), "-i".into(), "desktop".into()]);
+            }
+        }
+        filters.push(format!(
+            "[{input_idx}:v]scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[ov{si}]"));
+        filters.push(format!("[{base}][ov{si}]overlay={sx}:{sy}[base{}]", si + 1));
+        base = format!("base{}", si + 1);
+        input_idx += 1;
+    }
+    // audio mixer
+    let mut audio_labels: Vec<String> = Vec::new();
+    if !preview {
+        for (key_on, key_dev, key_vol, label) in [
+            ("mic_on","mic_device","mic_vol","amic"),
+            ("desk_on","desk_device","desk_vol","adesk"),
+        ] {
+            let dev = get(cfg, key_dev, "");
+            if get(cfg, key_on, "0") == "1" && !dev.is_empty() {
+                a.extend(["-f".into(), "dshow".into(), "-i".into(), format!("audio={dev}")]);
+                let vol: f32 = get(cfg, key_vol, "100").parse::<f32>().unwrap_or(100.0) / 100.0;
+                filters.push(format!("[{input_idx}:a]volume={vol:.2},aresample=44100[{label}]"));
+                audio_labels.push(label.to_string());
+                input_idx += 1;
+            }
+        }
+        if audio_labels.is_empty() {
+            // kompatibilitas mode audio lama / silent
+            let audio = get(cfg, "audio", "");
+            if get(cfg, "audio_mode", "silent") != "silent" && !audio.is_empty() {
+                a.extend(["-f".into(), "dshow".into(), "-i".into(), format!("audio={audio}")]);
+                filters.push(format!("[{input_idx}:a]aresample=44100[amic]"));
+                audio_labels.push("amic".into());
+            } else {
+                a.extend(["-f".into(), "lavfi".into(), "-i".into(),
+                          "anullsrc=channel_layout=stereo:sample_rate=44100".into()]);
+                filters.push(format!("[{input_idx}:a]anull[aout]"));
+            }
+        } else if audio_labels.len() == 1 {
+            filters.push(format!("[{}]anull[aout]", audio_labels[0]));
+        } else {
+            let ins = audio_labels.iter().map(|l| format!("[{l}]")).collect::<String>();
+            filters.push(format!("{ins}amix=inputs={}:duration=longest:dropout_transition=0[aout]", audio_labels.len()));
+        }
+    }
+    if preview {
+        filters.push(format!("[{base}]format=rgb24[vout]"));
+        a.extend(["-filter_complex".into(), filters.join(";"),
+                  "-map".into(), "[vout]".into(), "-frames:v".into(), "1".into(),
+                  "-f".into(), "rawvideo".into(), "-".into()]);
+        return a;
+    }
+    a.extend(["-filter_complex".into(), filters.join(";")]);
     let encoder = get(cfg, "encoder", "h264_qsv");
     let bitrate = get(cfg, "bitrate", "2500k");
-    let fps = get(cfg, "fps", "30");
-    let (ow, oh) = (get(cfg,"width","720"), get(cfg,"height","1280"));
-    let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "info".into(),
-        "-f".into(), "gdigrab".into(), "-framerate".into(), fps.clone(), "-draw_mouse".into(), "0".into()];
-    if capture == "monitor" {
-        // monitor= x,y,w,h
-        let m = get(cfg, "monitor", "0,0,1920,1080");
-        let parts: Vec<&str> = m.split(',').collect();
-        if parts.len() == 4 {
-            a.extend(["-offset_x".into(), parts[0].into(), "-offset_y".into(), parts[1].into(),
-                      "-video_size".into(), format!("{}x{}", parts[2], parts[3])]);
-        }
-        a.extend(["-i".into(), "desktop".into()]);
-    } else if capture == "window" && !window.is_empty() {
-        a.extend(["-i".into(), format!("title={window}")]);
-    } else {
-        a.extend(["-i".into(), "desktop".into()]);
-    }
-    if audio_mode == "silent" || audio.is_empty() {
-        a.extend(["-f".into(), "lavfi".into(), "-i".into(),
-                  "anullsrc=channel_layout=stereo:sample_rate=44100".into()]);
-    } else {
-        a.extend(["-f".into(), "dshow".into(), "-i".into(), format!("audio={audio}")]);
-    }
-    let vf = format!("scale={ow}:{oh}:force_original_aspect_ratio=decrease,pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
-    a.extend(["-vf".into(), vf, "-c:v".into(), encoder.clone(),
-              "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
-              "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate,
-              "-bufsize".into(), "5000k".into(), "-g".into(), (fps.parse::<i32>().unwrap_or(30)*2).to_string(),
-              "-keyint_min".into(), (fps.parse::<i32>().unwrap_or(30)*2).to_string(), "-sc_threshold".into(), "0".into(),
-              "-r".into(), fps]);
-    if encoder == "libx264" {
-        a.extend(["-preset".into(), "veryfast".into()]);
-    } else {
-        a.extend(["-preset".into(), "veryfast".into(), "-async_depth".into(), "1".into()]);
-    }
+    let gop = (fps.parse::<i32>().unwrap_or(30) * 2).to_string();
+    a.extend(["-map".into(), format!("[{base}]"), "-map".into(), "[aout]".into(),
+        "-c:v".into(), encoder.clone(), "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
+        "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate, "-bufsize".into(), "5000k".into(),
+        "-g".into(), gop.clone(), "-keyint_min".into(), gop, "-sc_threshold".into(), "0".into(),
+        "-r".into(), fps, "-preset".into(), "veryfast".into()]);
+    if encoder != "libx264" { a.extend(["-async_depth".into(), "1".into()]); }
     a.extend(["-c:a".into(), "aac".into(), "-profile:a".into(), "aac_low".into(),
-              "-b:a".into(), "96k".into(), "-ar".into(), "44100".into(), "-ac".into(), "2".into(),
-              "-shortest".into(), "-flvflags".into(), "no_duration_filesize".into(),
-              "-f".into(), "flv".into(),
-              if key.is_empty() { rtmp.to_string() } else { format!("{}/{}", rtmp.trim_end_matches('/'), key) }]);
+        "-b:a".into(), "96k".into(), "-ar".into(), "44100".into(), "-ac".into(), "2".into(),
+        "-flvflags".into(), "no_duration_filesize".into(), "-f".into(), "flv".into(), rtmp.to_string()]);
     a
 }
 
@@ -583,9 +740,9 @@ fn classify_ffmpeg(lines: &[String]) -> String {
 
 // Jalankan ffmpeg, stderr ditangkap ke log GUI (ringkas) + buffer alasan.
 // Return (exit_ok, detik_berjalan, baris_stderr_terakhir)
-fn run_ffmpeg_once(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String),
+fn run_ffmpeg_once(cfg: &HashMap<String,String>, scene: &Scene, push: &str, log: &dyn Fn(String),
                    live_pid: &Arc<Mutex<Option<u32>>>) -> (bool, u64, Vec<String>) {
-    let args = build_args(cfg, push, "");
+    let args = build_args_scene(cfg, scene, push, false);
     let mut cmd = Command::new(find_ffmpeg());
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -629,36 +786,37 @@ fn run_ffmpeg_once(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String
 // hanya berhenti kalau user Stop atau semua cara gagal.
 fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String),
             stop: &Arc<AtomicBool>, live_pid: &Arc<Mutex<Option<u32>>>) {
-    let window = get(cfg, "window", "");
-    let mut attempts: Vec<(String,String,String)> = Vec::new(); // (label, window, encoder)
-    if !window.is_empty() {
-        attempts.push((format!("jendela '{window}' + QuickSync"), window.clone(), "h264_qsv".into()));
-        attempts.push((format!("jendela '{window}' + libx264"), window.clone(), "libx264".into()));
+    let scene = current_scene(cfg);
+    let desktop_scene = Scene { name: "Fallback Desktop".into(), sources: vec![Source::new("desktop")] };
+    let simple = scene.sources.len() <= 1 && scene.sources.first().map(|x| x.kind.as_str()) == Some("desktop");
+    // (label, scene, encoder)
+    let mut attempts: Vec<(String, Scene, String)> = vec![
+        (format!("scene '{}' + QuickSync", scene.name), scene.clone(), "h264_qsv".into()),
+        (format!("scene '{}' + libx264", scene.name), scene.clone(), "libx264".into()),
+    ];
+    if !simple {
+        attempts.push(("fallback desktop + QuickSync".into(), desktop_scene.clone(), "h264_qsv".into()));
+        attempts.push(("fallback desktop + libx264".into(), desktop_scene, "libx264".into()));
     }
-    attempts.push(("seluruh desktop + QuickSync".into(), String::new(), "h264_qsv".into()));
-    attempts.push(("seluruh desktop + libx264".into(), String::new(), "libx264".into()));
-    let mut all: Vec<(String,String,String,String)> = Vec::new();
-    for (pi,push) in pushes.iter().enumerate() {
-        for (label,win,enc) in &attempts {
-            all.push((format!("kandidat{} {label}", pi+1), win.clone(), enc.clone(), push.clone()));
+    let mut all: Vec<(String, Scene, String, String)> = Vec::new();
+    for (pi, push) in pushes.iter().enumerate() {
+        for (label, sc, enc) in &attempts {
+            all.push((format!("kandidat{} {label}", pi + 1), sc.clone(), enc.clone(), push.clone()));
         }
     }
-    let attempts = all;
-    for (i,(label,win,enc,push)) in attempts.iter().enumerate() {
+    for (i, (label, sc, enc, push)) in all.iter().enumerate() {
         if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
         let mut c = cfg.clone();
-        c.insert("window".into(), win.clone());
         c.insert("encoder".into(), enc.clone());
-        log(format!("Push cara {}: {label}...", i+1));
-        let (ok, secs, lines) = run_ffmpeg_once(&c, push, log, live_pid);
+        log(format!("Push cara {}: {label}...", i + 1));
+        let (ok, secs, lines) = run_ffmpeg_once(&c, sc, push, log, live_pid);
         if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
         if secs >= 20 {
-            // Sempat live cukup lama lalu putus: jangan ganti cara diam-diam
             log(format!("ffmpeg berhenti setelah {secs} detik. Penyebab: {}. Room ditutup; Go Live lagi untuk live ulang.", classify_ffmpeg(&lines)));
             return;
         }
-        log(format!("Cara {} gagal cepat ({secs} detik): {}.{}", i+1, classify_ffmpeg(&lines),
-            if i+1 < attempts.len() { " Coba cara berikutnya, room tetap terbuka..." } else { "" }));
+        log(format!("Cara {} gagal cepat ({secs} detik): {}.{}", i + 1, classify_ffmpeg(&lines),
+            if i + 1 < all.len() { " Coba cara berikutnya, room tetap terbuka..." } else { "" }));
         let _ = ok;
     }
     log("Semua cara push gagal. Room ditutup. Perbaiki penyebab di log di atas lalu Go Live lagi.".into());
@@ -684,6 +842,7 @@ struct App {
     live_pid: Arc<Mutex<Option<u32>>>, stop_flag: Arc<AtomicBool>,
     live_since: Option<std::time::Instant>, stats: String,
     preview_tex: Option<egui::TextureHandle>, preview_on: bool,
+    scenes: Vec<Scene>, active_scene: usize, sel_source: usize, video_devices: Vec<String>,
     preview_busy: Arc<AtomicBool>, last_preview: std::time::Instant,
 }
 impl App {
@@ -692,10 +851,12 @@ impl App {
         let mut cfg = load_config();
         for (k,v) in [("title","Live seru hari ini"),("capture","desktop"),("width","720"),("height","1280"),
             ("fps","30"),("bitrate","2500k"),("encoder","h264_qsv"),("audio_mode","silent"),
-            ("url","http://127.0.0.1:8770"),("account","akun-utama")] {
+            ("url","http://127.0.0.1:8770"),("account","akun-utama"),
+            ("mic_on","0"),("mic_vol","100"),("desk_on","0"),("desk_vol","80")] {
             cfg.entry(k.into()).or_insert_with(|| v.into());
         }
         let accounts = list_accounts();
+        let (scenes, active_scene) = load_scenes();
         let acc = cfg["account"].clone();
         set_session_file(&format!("accounts/{acc}.txt"));
         Self { rx, tx, log: vec!["TikTok Studio Lite (versi Rust) — bukan aplikasi resmi TikTok.".into(),
@@ -703,7 +864,8 @@ impl App {
             windows: Vec::new(), monitors: Vec::new(), audio_devices: Vec::new(),
             accounts, new_account: String::new(), live_pid: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new(),
-            preview_tex: None, preview_on: true, preview_busy: Arc::new(AtomicBool::new(false)),
+            preview_tex: None, preview_on: true, scenes, active_scene, sel_source: 0,
+            video_devices: Vec::new(), preview_busy: Arc::new(AtomicBool::new(false)),
             last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10) }
     }
     fn logger(tx: Sender<Msg>) -> impl Fn(String) { move |s| { let _ = tx.send(Msg::Log(s)); } }
@@ -745,14 +907,19 @@ impl App {
     fn do_live(&mut self) {
         self.save_cfg(); self.busy = true; self.stop_flag.store(false, Ordering::SeqCst);
         self.live_since = Some(std::time::Instant::now());
-        if self.cfg.get("capture").map(|s|s.as_str())==Some("url") {
-            let url = get(&self.cfg,"url","http://127.0.0.1:8770");
-            self.log.push(format!("Membuka browser source {url} ..."));
-            #[cfg(windows)] { let _ = Command::new("cmd").args(["/C","start","",&url]).spawn(); }
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            if get(&self.cfg,"window","").is_empty() { self.cfg.insert("window".into(),"Kebon".into()); }
-            self.cfg.insert("capture".into(),"window".into());
+        save_scenes(&self.scenes, self.active_scene);
+        let mut scene = self.scenes[self.active_scene].clone();
+        for src in scene.sources.iter_mut() {
+            if src.kind == "url" && src.visible {
+                self.log.push(format!("Membuka browser source {} ...", src.url));
+                #[cfg(windows)] { let _ = Command::new("cmd").args(["/C","start","",&src.url]).spawn(); }
+                if src.window.is_empty() { src.window = "Kebon".into(); }
+            }
         }
+        if scene.sources.iter().any(|x| x.kind=="url" && x.visible) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        set_current_scene(scene);
         let tx=self.tx.clone(); let cfg=self.cfg.clone();
         let title=get(&cfg,"title","Live seru hari ini");
         let live_pid=self.live_pid.clone(); let stop_flag=self.stop_flag.clone();
@@ -802,6 +969,8 @@ impl App {
             let text=String::from_utf8_lossy(&o.stderr).to_string();
             self.audio_devices=text.lines().filter(|l|l.contains("(audio)"))
                 .filter_map(|l|l.split('"').nth(1).map(|s|s.to_string())).collect();
+            self.video_devices=text.lines().filter(|l|l.contains("(video)"))
+                .filter_map(|l|l.split('"').nth(1).map(|s|s.to_string())).collect();
         }
         self.log.push(format!("Display: {} · Window: {} · Audio: {}",self.monitors.len(),self.windows.len(),self.audio_devices.len()));
     }
@@ -813,22 +982,10 @@ impl App {
         self.last_preview = std::time::Instant::now();
         self.preview_busy.store(true, Ordering::SeqCst);
         let cfg = self.cfg.clone(); let tx = self.tx.clone(); let busy = self.preview_busy.clone();
+        let scene = self.scenes[self.active_scene].clone();
         std::thread::spawn(move || {
             let (pw, ph) = (360usize, 640usize);
-            let mut a: Vec<String> = vec!["-hide_banner".into(),"-loglevel".into(),"error".into(),
-                "-f".into(),"gdigrab".into(),"-framerate".into(),"1".into(),"-draw_mouse".into(),"0".into()];
-            let capture = get(&cfg,"capture","desktop"); let window = get(&cfg,"window","");
-            if capture=="monitor" {
-                let m=get(&cfg,"monitor","0,0,1920,1080"); let p:Vec<&str>=m.split(',').collect();
-                if p.len()==4 { a.extend(["-offset_x".into(),p[0].into(),"-offset_y".into(),p[1].into(),
-                    "-video_size".into(),format!("{}x{}",p[2],p[3])]); }
-                a.extend(["-i".into(),"desktop".into()]);
-            } else if (capture=="window"||capture=="url") && !window.is_empty() {
-                a.extend(["-i".into(),format!("title={window}")]);
-            } else { a.extend(["-i".into(),"desktop".into()]); }
-            a.extend(["-frames:v".into(),"1".into(),
-                "-vf".into(),format!("scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2,format=rgb24"),
-                "-f".into(),"rawvideo".into(),"-".into()]);
+            let a = build_args_scene(&cfg, &scene, "", true);
             let mut cmd = Command::new(find_ffmpeg());
             cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::null());
             #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
@@ -942,45 +1099,143 @@ impl eframe::App for App {
                 }
             });
             if let Some(tex)=&self.qr_tex{ ui.image((tex.id(),egui::vec2(220.0,220.0))); }
-            section(ui,"SOURCE / SCENE");
-            let capture=get(&self.cfg,"capture","desktop");
-            for (v,label,desc) in [
-                ("desktop","🖥  Seluruh desktop","Tangkap semua layar"),
-                ("monitor","🖵  Display pilihan","Satu monitor tertentu"),
-                ("window","🪟  Window pilihan","Satu jendela aplikasi"),
-                ("url","🌐  Browser source","URL lokal, mis. Kebon Duren"),
-            ] {
-                let sel=capture==v;
-                let resp=ui.add(egui::Button::new(
-                    egui::RichText::new(format!("{label}\n{desc}")).size(12.0))
-                    .fill(if sel {PINK} else {PANEL2}).min_size(egui::vec2(248.0,40.0)));
-                if resp.clicked(){ self.cfg.insert("capture".into(),v.into()); }
+            section(ui,"SCENE");
+            let scene_names: Vec<String> = self.scenes.iter().map(|s| s.name.clone()).collect();
+            for (i, name) in scene_names.iter().enumerate() {
+                if ui.selectable_label(i == self.active_scene, format!("🎬 {name}")).clicked() {
+                    self.active_scene = i; self.sel_source = 0;
+                    save_scenes(&self.scenes, self.active_scene);
+                }
             }
-            if ui.button("↻ Muat display / window / audio").clicked(){self.refresh_devices();}
-            if capture=="monitor" {
-                let mons=self.monitors.clone();
-                egui::ComboBox::from_label("Display").selected_text(get(&self.cfg,"monitor_label","pilih display")).show_ui(ui,|ui|{
-                    for m in &mons { if ui.selectable_label(false,m).clicked(){
-                        if let Some(bounds)=m.split_whitespace().nth(1){
-                            self.cfg.insert("monitor".into(),bounds.to_string());
-                            self.cfg.insert("monitor_label".into(),m.clone());
-                        } } }
+            ui.horizontal(|ui|{
+                if ui.button("+ Scene").clicked() {
+                    let n = self.scenes.len() + 1;
+                    self.scenes.push(Scene { name: format!("Scene {n}"), sources: vec![Source::new("desktop")] });
+                    self.active_scene = self.scenes.len() - 1; self.sel_source = 0;
+                    save_scenes(&self.scenes, self.active_scene);
+                }
+                if ui.button("🗑 Scene").clicked() && self.scenes.len() > 1 {
+                    self.scenes.remove(self.active_scene);
+                    if self.active_scene >= self.scenes.len() { self.active_scene = self.scenes.len() - 1; }
+                    self.sel_source = 0;
+                    save_scenes(&self.scenes, self.active_scene);
+                }
+            });
+            {
+                let sc = &mut self.scenes[self.active_scene];
+                ui.horizontal(|ui|{ ui.label(egui::RichText::new("Nama:").color(MUTED));
+                    ui.text_edit_singleline(&mut sc.name); });
+            }
+            section(ui,"SOURCE / LAYER");
+            ui.label(egui::RichText::new("Urutan = tumpukan layer, bawah ke atas.").size(11.0).color(MUTED));
+            let n_src = self.scenes[self.active_scene].sources.len();
+            if self.sel_source >= n_src && n_src > 0 { self.sel_source = n_src - 1; }
+            for i in 0..n_src {
+                let (name, kind, visible) = {
+                    let s = &self.scenes[self.active_scene].sources[i];
+                    (s.name.clone(), s.kind.clone(), s.visible)
+                };
+                let icon = match kind.as_str() {
+                    "desktop"|"monitor" => "🖥", "window" => "🪟", "url" => "🌐",
+                    "image" => "🖼", "text" => "🔤", "camera" => "📷", _ => "▣",
+                };
+                ui.horizontal(|ui|{
+                    if ui.selectable_label(i == self.sel_source, format!("{icon} {name}")).clicked() {
+                        self.sel_source = i;
+                    }
+                    if ui.button(if visible {"👁"} else {"🚫"}).on_hover_text("Tampil / sembunyi").clicked() {
+                        self.scenes[self.active_scene].sources[i].visible = !visible;
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
+                    if ui.button("↑").on_hover_text("Naik layer").clicked() && i + 1 < n_src {
+                        self.scenes[self.active_scene].sources.swap(i, i + 1);
+                        self.sel_source = i + 1;
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
+                    if ui.button("↓").on_hover_text("Turun layer").clicked() && i > 0 {
+                        self.scenes[self.active_scene].sources.swap(i, i - 1);
+                        self.sel_source = i - 1;
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
                 });
             }
-            if capture=="window" || capture=="url" {
-                ui.label(egui::RichText::new("Judul window:").color(MUTED));
-                let mut v=get(&self.cfg,"window","");
-                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("window".into(),v);}
-                let wins=self.windows.clone();
-                if !wins.is_empty(){ egui::ComboBox::from_label("Window").selected_text("pilih window").show_ui(ui,|ui|{
-                    for w in &wins{ if ui.selectable_label(false,w).clicked(){self.cfg.insert("window".into(),w.clone());} }
-                });}
-            }
-            if capture=="url" {
-                ui.label(egui::RichText::new("URL browser source:").color(MUTED));
-                let mut v=get(&self.cfg,"url","");
-                if ui.text_edit_singleline(&mut v).changed(){self.cfg.insert("url".into(),v);}
-                ui.label(egui::RichText::new("URL dibuka di browser, lalu window-nya ditangkap.").size(11.0).color(MUTED));
+            ui.horizontal_wrapped(|ui|{
+                for (kind, label) in [("desktop","+ Display"),("window","+ Window"),("url","+ Browser"),
+                                      ("image","+ Gambar"),("text","+ Teks"),("camera","+ Kamera")] {
+                    if ui.button(label).clicked() {
+                        self.scenes[self.active_scene].sources.push(Source::new(kind));
+                        self.sel_source = self.scenes[self.active_scene].sources.len() - 1;
+                        save_scenes(&self.scenes, self.active_scene);
+                    }
+                }
+            });
+            if ui.button("↻ Muat display / window / audio / kamera").clicked(){self.refresh_devices();}
+            if n_src > 0 {
+                section(ui,"PROPERTI SOURCE");
+                let wins = self.windows.clone();
+                let mons = self.monitors.clone();
+                let vdevs = self.video_devices.clone();
+                let src = &mut self.scenes[self.active_scene].sources[self.sel_source];
+                ui.horizontal(|ui|{ ui.label(egui::RichText::new("Nama:").color(MUTED));
+                    ui.text_edit_singleline(&mut src.name); });
+                ui.checkbox(&mut src.visible, "Tampil di live");
+                match src.kind.as_str() {
+                    "window" | "url" => {
+                        if src.kind == "url" {
+                            ui.label(egui::RichText::new("URL browser source:").color(MUTED));
+                            ui.text_edit_singleline(&mut src.url);
+                        }
+                        ui.label(egui::RichText::new("Judul window:").color(MUTED));
+                        ui.text_edit_singleline(&mut src.window);
+                        if !wins.is_empty() {
+                            egui::ComboBox::from_label("Pilih window").selected_text("daftar window").show_ui(ui,|ui|{
+                                for w in &wins { if ui.selectable_label(false,w).clicked(){ src.window = w.clone(); } }
+                            });
+                        }
+                    }
+                    "monitor" => {
+                        if !mons.is_empty() {
+                            egui::ComboBox::from_label("Display").selected_text("pilih display").show_ui(ui,|ui|{
+                                for m in &mons { if ui.selectable_label(false,m).clicked(){
+                                    if let Some(b) = m.split_whitespace().nth(1) {
+                                        src.path = b.to_string();
+                                    } } }
+                            });
+                        } else { ui.label(egui::RichText::new("Klik ↻ Muat dulu.").size(11.0).color(MUTED)); }
+                    }
+                    "image" => {
+                        ui.label(egui::RichText::new("Path gambar (PNG/JPG):").color(MUTED));
+                        ui.text_edit_singleline(&mut src.path);
+                        ui.label(egui::RichText::new("Contoh: C:\\Users\\kamu\\Pictures\\logo.png").size(11.0).color(MUTED));
+                    }
+                    "text" => {
+                        ui.label(egui::RichText::new("Isi teks:").color(MUTED));
+                        ui.text_edit_singleline(&mut src.text);
+                    }
+                    "camera" => {
+                        ui.label(egui::RichText::new("Device kamera:").color(MUTED));
+                        ui.text_edit_singleline(&mut src.device);
+                        if !vdevs.is_empty() {
+                            egui::ComboBox::from_label("Kamera").selected_text("pilih kamera").show_ui(ui,|ui|{
+                                for d in &vdevs { if ui.selectable_label(false,d).clicked(){ src.device = d.clone(); } }
+                            });
+                        } else { ui.label(egui::RichText::new("Klik ↻ Muat untuk daftar kamera.").size(11.0).color(MUTED)); }
+                    }
+                    _ => {}
+                }
+                ui.label(egui::RichText::new("Posisi & ukuran (% canvas):").color(MUTED));
+                ui.add(egui::Slider::new(&mut src.x, 0..=95).text("X"));
+                ui.add(egui::Slider::new(&mut src.y, 0..=95).text("Y"));
+                ui.add(egui::Slider::new(&mut src.w, 5..=100).text("Lebar"));
+                ui.add(egui::Slider::new(&mut src.h, 5..=100).text("Tinggi"));
+                if ui.button("🗑 Hapus source ini").clicked() {
+                    self.scenes[self.active_scene].sources.remove(self.sel_source);
+                    self.sel_source = 0;
+                }
+                if ui.button("💾 Simpan scene").clicked() {
+                    save_scenes(&self.scenes, self.active_scene);
+                    self.log.push("Scene tersimpan.".into());
+                }
             }
             ui.checkbox(&mut self.preview_on,"Preview scene (mati saat live)");
             });
@@ -999,14 +1254,28 @@ impl eframe::App for App {
             combo(ui,"FPS:",&mut self.cfg,"fps",&[("24","24"),("30","30"),("60","60")]);
             combo(ui,"Bitrate:",&mut self.cfg,"bitrate",&[("1500k","1500 kbps hemat"),("2500k","2500 kbps"),("4000k","4000 kbps"),("6000k","6000 kbps")]);
             combo(ui,"Encoder:",&mut self.cfg,"encoder",&[("h264_qsv","QuickSync (ringan)"),("libx264","libx264 CPU")]);
-            combo(ui,"Audio:",&mut self.cfg,"audio_mode",&[("silent","Silent"),("mic","Microphone"),("desktop","Suara desktop / loopback")]);
-            if self.cfg.get("audio_mode").map(|s|s.as_str())!=Some("silent") {
-                let devs=self.audio_devices.clone();
-                egui::ComboBox::from_label("Device audio").selected_text(get(&self.cfg,"audio","pilih device (muat dulu)")).show_ui(ui,|ui|{
-                    for d in &devs{ if ui.selectable_label(false,d).clicked(){self.cfg.insert("audio".into(),d.clone());} }
-                });
-                ui.label(egui::RichText::new("Suara desktop butuh device loopback (Stereo Mix / virtual-audio-capturer).").size(11.0).color(MUTED));
+            section(ui,"AUDIO MIXER");
+            for (label, key_on, key_dev, key_vol) in [
+                ("🎤 Microphone","mic_on","mic_device","mic_vol"),
+                ("🔊 Suara desktop","desk_on","desk_device","desk_vol"),
+            ] {
+                let mut on = get(&self.cfg,key_on,"0")=="1";
+                if ui.checkbox(&mut on,label).changed() {
+                    self.cfg.insert(key_on.into(), if on {"1".into()} else {"0".into()});
+                }
+                if on {
+                    let devs=self.audio_devices.clone();
+                    egui::ComboBox::from_id_salt(key_dev).selected_text(get(&self.cfg,key_dev,"pilih device (↻ Muat dulu)")).show_ui(ui,|ui|{
+                        for d in &devs{ if ui.selectable_label(false,d).clicked(){self.cfg.insert(key_dev.into(),d.clone());} }
+                    });
+                    let mut vol: i32 = get(&self.cfg,key_vol,"100").parse().unwrap_or(100);
+                    if ui.add(egui::Slider::new(&mut vol,0..=150).text("Volume %")).changed() {
+                        self.cfg.insert(key_vol.into(),vol.to_string());
+                    }
+                }
             }
+            ui.label(egui::RichText::new("Mic + desktop dicampur (amix). Suara desktop butuh device loopback (Stereo Mix / virtual-audio-capturer). Keduanya mati = silent.")
+                .size(11.0).color(MUTED));
             if ui.button("💾 Simpan config").clicked(){self.save_cfg();self.log.push("Config tersimpan.".into());}
             section(ui,"CHAT & GIFT");
             egui::Frame::none().fill(PANEL).inner_margin(10.0).rounding(8.0).show(ui,|ui|{
@@ -1049,9 +1318,9 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(6.0);
-                let cap=get(&self.cfg,"capture","desktop");
-                let cap_label=match cap.as_str(){"monitor"=>"Display pilihan","window"=>"Window pilihan","url"=>"Browser source",_=>"Seluruh desktop"};
-                ui.label(egui::RichText::new(format!("Scene: {cap_label} · {}×{} · {} fps · {} · {}",
+                let cap_label=self.scenes[self.active_scene].name.clone();
+                ui.label(egui::RichText::new(format!("Scene: {cap_label} ({} layer) · {}×{} · {} fps · {} · {}",
+                    self.scenes[self.active_scene].sources.iter().filter(|x|x.visible).count(),
                     get(&self.cfg,"width","720"),get(&self.cfg,"height","1280"),
                     get(&self.cfg,"fps","30"),get(&self.cfg,"bitrate","2500k"),
                     if get(&self.cfg,"encoder","h264_qsv")=="h264_qsv" {"QuickSync"} else {"libx264"}))
@@ -1123,6 +1392,20 @@ mod tests {
         let p = parse_set_cookies(h);
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], ("sessionid_ss".into(), "ABC".into()));
+    }
+    #[test]
+    fn scene_graph() {
+        let mut cfg = HashMap::new();
+        cfg.insert("mic_on".into(),"1".into());
+        cfg.insert("mic_device".into(),"Mic".into());
+        cfg.insert("desk_on".into(),"1".into());
+        cfg.insert("desk_device".into(),"Stereo Mix".into());
+        let mut txt = Source::new("text"); txt.text = "Halo: dunia".into();
+        let scene = Scene { name:"T".into(), sources: vec![Source::new("desktop"), txt] };
+        let a = build_args_scene(&cfg,&scene,"rtmp://x/live",false).join(" ");
+        assert!(a.contains("overlay=") && a.contains("drawtext") && a.contains("amix=inputs=2"));
+        let p = build_args_scene(&cfg,&scene,"",true).join(" ");
+        assert!(p.contains("rawvideo") && !p.contains("amix"));
     }
     #[test]
     fn secret_inject() {

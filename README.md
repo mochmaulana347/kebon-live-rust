@@ -19,7 +19,11 @@ Telegram **@wolfzix** · TikTok **@schvir**
 
 - **Login QR** langsung dari aplikasi, tanpa stream key.
 - **Multi akun**: gonta-ganti akun, sesi tersimpan terpisah per akun.
-- **Preview scene** di tengah, mirip LIVE Studio.
+- **Scene & layer ala OBS Lite**: banyak scene, source bertumpuk
+  (display/window/browser/gambar/teks/kamera), susun urutan layer,
+  tampil/sembunyi, posisi & ukuran persen canvas.
+- **Audio mixer**: mic + suara desktop dicampur, volume per channel.
+- **Preview scene** hasil komposit layer di tengah, mirip LIVE Studio.
 - **Source / scene**: seluruh desktop, display/monitor pilihan, window
   pilihan, browser source URL lokal (mis. `http://127.0.0.1:8770`).
 - **Pengaturan live**: judul, resolusi portrait/landscape/hemat, FPS,
@@ -64,7 +68,20 @@ login akunmu. Hapus file sesi akun untuk logout.
 - Tombol 🗑 menghapus akun aktif (beserta sesinya).
 - Sesi lama dari versi sebelumnya otomatis menjadi `akun-utama`.
 
-### 3. Pilih source / scene
+### 3. Scene & source layer (ala OBS)
+
+Panel kiri **SCENE**: buat banyak scene (mis. Scene Utama, Scene Browser),
+klik untuk berpindah. **SOURCE / LAYER**: tambah source dengan tombol
+`+ Display`, `+ Window`, `+ Browser`, `+ Gambar`, `+ Teks`, `+ Kamera`.
+Urutan daftar = tumpukan layer dari bawah ke atas; tombol ↑ ↓ menyusun
+layer, 👁 tampil/sembunyi. Klik source untuk properti: nama, judul
+window/URL/path gambar/isi teks/device kamera, dan slider posisi X/Y
+serta lebar/tinggi dalam persen canvas — mis. kamera kecil di pojok
+bawah, logo gambar di pojok atas, teks judul di bawah. Klik
+**💾 Simpan scene**; scene tersimpan di `scenes.txt` di sebelah exe.
+Preview di tengah adalah hasil komposit layer yang sebenarnya.
+
+### 4. Pilih source dasar
 
 Di panel kiri **SOURCE / SCENE**:
 
@@ -87,7 +104,7 @@ Preview scene di tengah memperbarui diri tiap ±1,5 detik saat tidak live,
 dan mati otomatis saat live supaya tidak makan CPU. Bisa dimatikan lewat
 checkbox **Preview scene**.
 
-### 4. Atur kualitas (panel kanan)
+### 5. Atur kualitas (panel kanan)
 
 - **Judul live**: judul yang tampil ke penonton.
 - **Resolusi**: `720×1280 portrait` paling seimbang buat laptop kentang;
@@ -96,14 +113,15 @@ checkbox **Preview scene**.
 - **Bitrate**: 2500 kbps standar; 1500 kbps untuk internet pelan.
 - **Encoder**: **QuickSync** (GPU Intel) paling ringan; kalau gagal,
   aplikasi otomatis fallback ke libx264.
-- **Audio**: `Silent`, `Microphone`, atau suara desktop. Suara desktop
-  butuh device loopback (Stereo Mix / virtual-audio-capturer) — pilih
-  device-nya setelah klik **↻ Muat**.
+- **Audio mixer**: centang 🎤 Microphone dan/atau 🔊 Suara desktop,
+  pilih device, atur volume per channel; keduanya dicampur. Suara
+  desktop butuh device loopback (Stereo Mix / virtual-audio-capturer).
+  Keduanya mati = silent.
 
 Klik **💾 Simpan config** supaya pengaturan tersimpan di `kebon-live.txt`
 di sebelah exe (nama file lama dipertahankan demi kompatibilitas).
 
-### 5. GO LIVE
+### 6. GO LIVE
 
 1. Pastikan akun, source, dan judul sudah benar; cek preview scene.
 2. Klik **▶ GO LIVE** merah di kanan atas.
