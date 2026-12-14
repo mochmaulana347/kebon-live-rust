@@ -949,6 +949,11 @@ fn prepare_browser_sources(scene: &mut Scene, cfg: &HashMap<String, String>) -> 
     let cw: u32 = get(cfg, "width", "720").parse().unwrap_or(720);
     let ch: u32 = get(cfg, "height", "1280").parse().unwrap_or(1280);
     let fps: u32 = get(cfg, "fps", "30").parse().unwrap_or(30);
+    // Browser hanya hidup selama source-nya aktif; yang lain ditutup bersih.
+    let active: Vec<String> = scene.sources.iter()
+        .filter(|x| x.visible && x.kind == "url" && !x.url.trim().is_empty())
+        .map(|x| x.url.trim().to_string()).collect();
+    browser::retain_only(&active);
     for src in scene.sources.iter_mut().filter(|x| x.visible && x.kind == "url") {
         if src.url.trim().is_empty() {
             return Err(format!("Source '{}': URL browser masih kosong.", src.name));
@@ -1075,7 +1080,7 @@ impl App {
             windows: Vec::new(), monitors: Vec::new(), audio_devices: Vec::new(),
             accounts, new_account: String::new(), live_pid: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)), live_since: None, stats: String::new(),
-            preview_tex: None, preview_on: true, preview_error: String::new(),
+            preview_tex: None, preview_on: false, preview_error: String::new(),
             scenes, active_scene, sel_source: 0,
             video_devices: Vec::new(), preview_busy: Arc::new(AtomicBool::new(false)),
             last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10),
@@ -1274,7 +1279,14 @@ impl App {
         (pw as usize, ph as usize)
     }
     fn maybe_preview(&mut self) {
-        if !self.preview_on || self.busy || self.preview_busy.load(Ordering::SeqCst) { return; }
+        // Preview mati (default): tidak ada render berkala, browser offscreen
+        // ditutup, semua tenaga untuk live push. Canvas statis tetap bisa
+        // dipakai atur posisi/ukuran source.
+        if !self.preview_on {
+            if !self.busy { browser::retain_only(&[]); }
+            return;
+        }
+        if self.busy || self.preview_busy.load(Ordering::SeqCst) { return; }
         if self.last_preview.elapsed() < std::time::Duration::from_millis(2000) { return; }
         if let Some(err) = self.validate() {
             if self.preview_error != err { self.preview_error = err; }
@@ -1363,6 +1375,9 @@ fn kind_label(kind: &str) -> &'static str {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        browser::stop_all_browsers();
+    }
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() { match m {
             Msg::Log(s) => self.log.push(s),
@@ -1659,7 +1674,7 @@ impl eframe::App for App {
             }
             let muat_label = if self.devices_loading { "Memuat daftar..." } else { "Muat Ulang Daftar Display/Window" };
             if big_button(ui, muat_label, PANEL2).clicked() { self.refresh_devices(); }
-            ui.checkbox(&mut self.preview_on, "Preview nyala (mati otomatis saat live)");
+            ui.checkbox(&mut self.preview_on, "Preview render (berat — default mati, canvas statis saja)");
             if !self.show_log && ui.button("Tampilkan Log").clicked() { self.show_log = true; }
             });
         });
@@ -1947,7 +1962,7 @@ impl eframe::App for App {
                     painter.image(tex.id(), rect, egui::Rect::from_min_max(
                         egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 } else {
-                    let msg = if !self.preview_on { "Preview mati".to_string() }
+                    let msg = if !self.preview_on { "Canvas statis — seret kotak source untuk atur posisi".to_string() }
                         else if !self.preview_error.is_empty() {
                             format!("Preview belum bisa:\n{}", self.preview_error)
                         } else { "Memuat preview...".to_string() };
@@ -2036,6 +2051,11 @@ impl eframe::App for App {
                     if !s.visible { continue; }
                     let r = to_px(s.x, s.y, s.w, s.h);
                     let sel = i == self.sel_source;
+                    if !self.preview_on {
+                        painter.rect_filled(r.intersect(rect), 2.0,
+                            if sel { egui::Color32::from_rgba_unmultiplied(37, 244, 238, 36) }
+                            else { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22) });
+                    }
                     painter.rect_stroke(r, 2.0, egui::Stroke::new(
                         if sel { 2.0_f32 } else { 1.0_f32 },
                         if sel { CYAN } else { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90) }));

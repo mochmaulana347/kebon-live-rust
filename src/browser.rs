@@ -130,6 +130,17 @@ impl BrowserSource {
     fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(mut child) = lock(&self.child).take() {
+            // Bunuh seluruh pohon proses: renderer/GPU/utility Edge adalah
+            // child terpisah; kill() saja meninggalkan mereka jalan (berat
+            // dan terasa "Edge kebuka terus").
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .creation_flags(0x0800_0000).status();
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -181,7 +192,15 @@ pub fn ensure_browser_source(
             "Ukuran browser source tidak valid: {width}x{height} (harus 1..4096)."
         ));
     }
-    let fps = if fps == 0 { 30 } else { fps.min(60) };
+    let fps = if fps == 0 { 15 } else { fps.min(15) };
+    // Hemat: render browser maks sisi terpanjang 960px, ffmpeg upscale ke canvas.
+    let (width, height) = {
+        let longest = width.max(height);
+        if longest > 960 {
+            let scale = 960.0 / longest as f64;
+            (((width as f64 * scale) as u32).max(160), ((height as f64 * scale) as u32).max(160))
+        } else { (width, height) }
+    };
 
     let key: CacheKey = (url.to_string(), width, height);
     // Lock cache dipegang selama launch supaya panggilan bersamaan untuk
@@ -210,6 +229,19 @@ pub fn stop_all_browsers() {
     for source in drained {
         source.shutdown();
     }
+}
+
+/// Matikan browser yang URL-nya tidak lagi aktif (source dimatikan/dihapus/
+/// ganti scene). Dipanggil tiap prepare; kosong = semua browser ditutup.
+pub fn retain_only(active_urls: &[String]) {
+    let drained: Vec<Arc<BrowserSource>> = {
+        let mut reg = lock(registry());
+        let keys: Vec<CacheKey> = reg.keys()
+            .filter(|k| !active_urls.iter().any(|u| u.trim() == k.0))
+            .cloned().collect();
+        keys.iter().filter_map(|k| reg.remove(k)).collect()
+    };
+    for source in drained { source.shutdown(); }
 }
 
 // ---------- pembuatan source ----------
@@ -271,6 +303,27 @@ fn start_browser(
         "--no-default-browser-check",
         "--disable-extensions",
         "--autoplay-policy=no-user-gesture-required",
+        "--window-position=-32000,-32000",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-translate",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-client-side-phishing-detection",
+        "--disable-notifications",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--no-pings",
+        "--metrics-recording-only",
+        "--renderer-process-limit=1",
+        "--process-per-site",
+        "--disk-cache-size=1048576",
+        "--media-cache-size=1048576",
+        "--js-flags=--max-old-space-size=128",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,msEdgeSidebarV2,msUndersideButton,EdgeShopping,msEdgeCollections,msEdgeSplitWindow,msEdgeWorkspaces,StartupBoost,msImplicitSignin,msEdgeCopilot,msEdgeDiscover,msBingChat,WebWidget,msEdgeShoppingSidebar",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
         &format!("--window-size={width},{height}"),
         "--remote-debugging-port=0",
         "--remote-debugging-address=127.0.0.1",
@@ -787,10 +840,11 @@ fn find_browser() -> Option<PathBuf> {
         }
         bases.push(PathBuf::from(r"C:\Program Files"));
         bases.push(PathBuf::from(r"C:\Program Files (x86)"));
+        // Edge paling akhir: fitur bawaannya paling berat di laptop kentang.
         let subpaths = [
-            r"Microsoft\Edge\Application\msedge.exe",
-            r"Google\Chrome\Application\chrome.exe",
             r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
         ];
         for sub in subpaths {
             for base in &bases {
@@ -803,7 +857,7 @@ fn find_browser() -> Option<PathBuf> {
     }
 
     #[cfg(windows)]
-    let names = ["msedge.exe", "chrome.exe", "brave.exe"];
+    let names = ["brave.exe", "chrome.exe", "msedge.exe"];
     #[cfg(not(windows))]
     let names = [
         "chromium",
