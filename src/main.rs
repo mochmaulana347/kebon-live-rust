@@ -417,7 +417,7 @@ fn whoami(log: &dyn Fn(String)) {
 // Cari semua string rtmp:// atau rtmpq:// di JSON bersarang mana pun
 // (data.stream_url.push_urls[], rtmp_push_url, dll).
 fn find_push_candidates(json: &str) -> Vec<String> {
-    let clean = json.replace("\\/", "/");
+    let clean = json.replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "=");
     let mut out: Vec<String> = Vec::new();
     for scheme in ["rtmp://", "rtmpq://", "rtmps://"] {
         let mut from = 0;
@@ -433,7 +433,7 @@ fn find_push_candidates(json: &str) -> Vec<String> {
     out
 }
 
-fn create_room(title: &str, log: &dyn Fn(String)) -> Option<(String, String, String)> {
+fn create_room(title: &str, log: &dyn Fn(String)) -> Option<(String, String, Vec<String>)> {
     merge_cookies(Vec::new(), false);
     for host in ["https://webcast.tiktokv.com", "https://webcast16-normal-c-alisg.tiktokv.com"] {
         let ci = curl_req(&format!("{host}/webcast/room/create_info/"), None);
@@ -454,9 +454,13 @@ fn create_room(title: &str, log: &dyn Fn(String)) -> Option<(String, String, Str
             .or_else(|| json_str(&resp, "stream_id"))
             .unwrap_or_else(|| room.clone());
         let candidates = find_push_candidates(&resp);
-        // ffmpeg tidak bisa rtmpq (QUIC): utamakan rtmp:// polos.
-        let push = candidates.iter().find(|u| u.starts_with("rtmp://")).cloned()
-            .or_else(|| candidates.first().cloned()).unwrap_or_default();
+        // Urut kandidat: rtmp:// bertoken dulu, rtmp polos, rtmps, rtmpq terakhir.
+        let mut cands = candidates.clone();
+        cands.sort_by_key(|u| {
+            let base = if u.starts_with("rtmp://") { 0 } else if u.starts_with("rtmps://") { 2 } else { 3 };
+            base + if u.contains('?') { 0 } else { 1 }
+        });
+        let push = cands.first().cloned().unwrap_or_default();
         log(format!("create {host}: status_code={code} room={} stream_url={} push_candidates={}",
             if room.is_empty() { "-" } else { &room },
             if resp.contains("\"stream_url\"") { "ada" } else { "tidak ada" },
@@ -468,7 +472,7 @@ fn create_room(title: &str, log: &dyn Fn(String)) -> Option<(String, String, Str
             if push.starts_with("rtmpq://") {
                 log("PERINGATAN: push_url hanya rtmpq (QUIC), ffmpeg mungkin gagal.".into());
             }
-            return Some((room, stream, push));
+            return Some((room, stream, cands));
         }
     }
     None
@@ -500,14 +504,19 @@ fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<Strin
     }
     let vf = format!("scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p");
     a.extend(["-vf".into(), vf, "-c:v".into(), encoder.clone(),
+              "-profile:v".into(), "main".into(), "-bf".into(), "0".into(),
               "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate,
-              "-bufsize".into(), "5000k".into(), "-g".into(), "60".into(), "-r".into(), fps]);
+              "-bufsize".into(), "5000k".into(), "-g".into(), "60".into(),
+              "-keyint_min".into(), "60".into(), "-sc_threshold".into(), "0".into(),
+              "-r".into(), fps]);
     if encoder == "libx264" {
         a.extend(["-preset".into(), "veryfast".into()]);
     } else {
         a.extend(["-preset".into(), "veryfast".into(), "-async_depth".into(), "1".into()]);
     }
-    a.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "96k".into(), "-ar".into(), "44100".into(),
+    a.extend(["-c:a".into(), "aac".into(), "-profile:a".into(), "aac_low".into(),
+              "-b:a".into(), "96k".into(), "-ar".into(), "44100".into(), "-ac".into(), "2".into(),
+              "-shortest".into(), "-flvflags".into(), "no_duration_filesize".into(),
               "-f".into(), "flv".into(),
               if key.is_empty() { rtmp.to_string() } else { format!("{}/{}", rtmp.trim_end_matches('/'), key) }]);
     a
@@ -519,6 +528,8 @@ fn classify_ffmpeg(lines: &[String]) -> String {
         "jendela dengan judul itu tidak ketemu (buka Kebon Duren di browser, judul tab harus mengandung teks di kolom Jendela)".into()
     } else if j.contains("unknown encoder") || j.contains("encoder") && (j.contains("not found") || j.contains("error initializing") || j.contains("invalid argument")) && j.contains("qsv") {
         "encoder QuickSync (h264_qsv) gagal di laptop ini".into()
+    } else if j.contains("operation not permitted") {
+        "server TikTok menolak publish RTMP (URL/token kandidat ini ditolak), coba kandidat berikutnya".into()
     } else if j.contains("connection refused") || j.contains("connection reset") || j.contains("failed to connect") || j.contains("403") || j.contains("404") {
         "RTMP ditolak/putus dari server TikTok".into()
     } else if j.contains("no such file") || j.contains("not found") {
@@ -576,7 +587,7 @@ fn run_ffmpeg_once(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String
 
 // Push dengan fallback berurutan. Room TIDAK ditutup selama retry;
 // hanya berhenti kalau user Stop atau semua cara gagal.
-fn run_push(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String),
+fn run_push(cfg: &HashMap<String,String>, pushes: &[String], log: &dyn Fn(String),
             stop: &Arc<AtomicBool>, live_pid: &Arc<Mutex<Option<u32>>>) {
     let window = get(cfg, "window", "");
     let mut attempts: Vec<(String,String,String)> = Vec::new(); // (label, window, encoder)
@@ -586,7 +597,14 @@ fn run_push(cfg: &HashMap<String,String>, push: &str, log: &dyn Fn(String),
     }
     attempts.push(("seluruh desktop + QuickSync".into(), String::new(), "h264_qsv".into()));
     attempts.push(("seluruh desktop + libx264".into(), String::new(), "libx264".into()));
-    for (i,(label,win,enc)) in attempts.iter().enumerate() {
+    let mut all: Vec<(String,String,String,String)> = Vec::new();
+    for (pi,push) in pushes.iter().enumerate() {
+        for (label,win,enc) in &attempts {
+            all.push((format!("kandidat{} {label}", pi+1), win.clone(), enc.clone(), push.clone()));
+        }
+    }
+    let attempts = all;
+    for (i,(label,win,enc,push)) in attempts.iter().enumerate() {
         if stop.load(Ordering::SeqCst) { log("Live dihentikan user.".into()); return; }
         let mut c = cfg.clone();
         c.insert("window".into(), win.clone());
@@ -617,6 +635,7 @@ struct App {
     title: String,
     window: String,
     busy: bool,
+    windows: Vec<String>,
     live_pid: Arc<Mutex<Option<u32>>>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -631,8 +650,9 @@ impl App {
                       "ffmpeg.exe taruh di sebelah exe ini.".into()],
             qr_tex: None,
             title: get(&cfg, "title", "Kebon Duren Live"),
-            window: get(&cfg, "window", "Kebon Duren"),
+            window: get(&cfg, "window", ""),
             busy: false,
+            windows: Vec::new(),
             live_pid: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -714,7 +734,7 @@ impl App {
             std::thread::spawn(move || {
                 let log2 = Self::logger(tx2);
                 while !stop2.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
                     if !stop2.load(Ordering::SeqCst) { ping_anchor(&r2, &s2, "2", &log2); }
                 }
             });
@@ -759,9 +779,27 @@ impl eframe::App for App {
                 ui.text_edit_singleline(&mut self.title);
             });
             ui.horizontal(|ui| {
-                ui.label("Jendela ditangkap:");
+                ui.label("Jendela (kosong=desktop):");
                 ui.text_edit_singleline(&mut self.window);
+                if ui.button("Daftar Jendela").clicked() {
+                    let out = Command::new("powershell").args(["-NoProfile","-Command",
+                        "Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object {$_.MainWindowTitle}"])
+                        .output();
+                    if let Ok(o) = out {
+                        self.windows = String::from_utf8_lossy(&o.stdout).lines()
+                            .map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                    }
+                }
             });
+            if !self.windows.is_empty() {
+                let wins = self.windows.clone();
+                egui::ComboBox::from_label("Pilih jendela")
+                    .selected_text(if self.window.is_empty() { "desktop".into() } else { self.window.clone() })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.window, String::new(), "desktop (seluruh layar)");
+                        for w in &wins { ui.selectable_value(&mut self.window, w.clone(), w); }
+                    });
+            }
             ui.horizontal(|ui| {
                 let live = self.live_pid.lock().unwrap().is_some();
                 if ui.add_enabled(!self.busy && !live, egui::Button::new("▶ Go Live")).clicked() { self.do_live(); }
@@ -803,7 +841,7 @@ fn main() {
             if let Some((room, stream, push)) = create_room(&title, &print) {
                 let (r2, s2) = (room.clone(), stream.clone());
                 std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
                     ping_anchor(&r2, &s2, "2", &|s| println!("{s}"));
                 });
                 run_push(&cfg, &push, &print, &Arc::new(AtomicBool::new(false)), &Arc::new(Mutex::new(None)));
