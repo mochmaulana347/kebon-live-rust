@@ -104,15 +104,108 @@ fn with_common(url: &str) -> String {
 
 fn jar_path() -> PathBuf { exe_dir().join("kebon-session.txt") }
 
+// Cookie sesi dikelola sendiri (bukan jar curl): cookie dari domain assurance
+// mana pun (tiktokv.com/.us/.eu) disinkron ke semua host TikTok, persis
+// syncSessionCookiesAcrossDomains di bridge. Jar curl lama menyimpan cookie
+// per-domain, jadi sessionid dari api16-*.tiktokv.com tidak pernah terkirim
+// ke www.tiktok.com -> account/info "session expired" padahal baru scan.
+const AUTH_COOKIES: [&str; 17] = [
+    "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss",
+    "odin_tt", "sid_ucp_v1", "ssid_ucp_v1", "store-idc", "tt-target-idc",
+    "store-country-code", "cmpl_token", "passport_csrf_token",
+    "passport_csrf_token_default", "ttwid", "msToken",
+];
+
+fn load_cookies() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let Ok(text) = std::fs::read_to_string(jar_path()) else { return out };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if line.starts_with('#') && !line.starts_with("#HttpOnly_") { continue; }
+        // Format lama Netscape jar curl: domain \t flag \t path \t secure \t expiry \t name \t value
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (name, value) = if fields.len() >= 7 {
+            (fields[5].trim().to_string(), fields[6].trim().to_string())
+        } else if let Some((k, v)) = line.split_once('=') {
+            (k.trim().to_string(), v.trim().to_string())
+        } else { continue };
+        if name.is_empty() || value.is_empty() || value == "deleted" { continue; }
+        if let Some(e) = out.iter_mut().find(|(n, _)| *n == name) { e.1 = value; }
+        else { out.push((name, value)); }
+    }
+    out
+}
+
+fn save_cookies(cookies: &[(String, String)]) {
+    // Jangan pernah menimpa sesi bagus dengan kosong.
+    if cookies.is_empty() { return; }
+    let mut text = String::from("# Kebon Live Rust session - JANGAN DIBAGIKAN\n");
+    for (n, v) in cookies { text.push_str(&format!("{n}={v}\n")); }
+    let _ = std::fs::write(jar_path(), text);
+}
+
+fn merge_cookies(new_pairs: Vec<(String, String)>, drop_idc: bool) -> Vec<(String, String)> {
+    let mut cookies = load_cookies();
+    for (name, value) in new_pairs {
+        if value.is_empty() || value == "deleted" { continue; }
+        // Aturan bridge: store-idc/tt-target-idc pra-login dari get_qrcode dibuang
+        // supaya polling QR tidak salah rute region.
+        if drop_idc && (name == "store-idc" || name == "tt-target-idc") { continue; }
+        if let Some(e) = cookies.iter_mut().find(|(n, _)| *n == name) {
+            if e.1 != value { e.1 = value; }
+        } else { cookies.push((name, value)); }
+    }
+    // Sintesis sessionid dari sessionid_ss, uid_tt dari uid_tt_ss (bridge CD).
+    for (dst, src) in [("sessionid", "sessionid_ss"), ("uid_tt", "uid_tt_ss")] {
+        if !cookies.iter().any(|(n, _)| n == dst) {
+            if let Some((_, v)) = cookies.iter().find(|(n, _)| n == src).cloned() {
+                cookies.push((dst.to_string(), v));
+            }
+        }
+    }
+    save_cookies(&cookies);
+    cookies
+}
+
+fn cookie_header() -> String {
+    load_cookies().iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ")
+}
+
+fn session_cookie_names() -> Vec<String> {
+    load_cookies().into_iter().map(|(n, _)| n)
+        .filter(|n| AUTH_COOKIES.contains(&n.as_str())).collect()
+}
+
+fn parse_set_cookies(headers: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in headers.lines() {
+        let line = line.trim();
+        let Some(rest) = line.to_lowercase().strip_prefix("set-cookie:").map(|_| &line[11..]) else { continue };
+        let first = rest.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = first.split_once('=') {
+            let (k, v) = (k.trim().to_string(), v.trim().to_string());
+            if !k.is_empty() && !v.is_empty() && v != "deleted" { out.push((k, v)); }
+        }
+    }
+    out
+}
+
 fn curl_req(url: &str, form: Option<&str>) -> String {
-    let jar = jar_path();
+    curl_req_opts(url, form, false)
+}
+
+fn curl_req_opts(url: &str, form: Option<&str>, drop_idc: bool) -> String {
     let full = with_common(url);
     let mut cmd = Command::new("curl");
-    cmd.args(["-s", "-L", "--max-time", "30",
+    cmd.args(["-s", "-L", "--max-time", "30", "-D", "-",
         "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "-H", "Referer: https://www.tiktok.com/ucenter_web/live_studio/login",
-        "-H", "sdk_aid: 8311",
-        "-b", &jar.to_string_lossy(), "-c", &jar.to_string_lossy()]);
+        "-H", "sdk_aid: 8311"]);
+    let cookie = cookie_header();
+    if !cookie.is_empty() {
+        cmd.args(["-H", &format!("Cookie: {cookie}")]);
+    }
     if let Some(f) = form {
         cmd.args(["-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded; charset=UTF-8", "--data", f]);
     }
@@ -123,7 +216,27 @@ fn curl_req(url: &str, form: Option<&str>) -> String {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     match cmd.output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            let raw = String::from_utf8_lossy(&o.stdout).into_owned();
+            // Pisahkan blok header (bisa >1 karena redirect) dari body JSON.
+            let mut rest = raw.as_str();
+            let mut headers_all = String::new();
+            loop {
+                let t = rest.trim_start_matches(['\r', '\n']);
+                if !t.to_lowercase().starts_with("http/") { rest = t; break; }
+                match t.find("\r\n\r\n").or_else(|| t.find("\n\n")) {
+                    Some(i) => {
+                        headers_all.push_str(&t[..i]);
+                        headers_all.push('\n');
+                        rest = &t[i..];
+                    }
+                    None => { rest = t; break; }
+                }
+            }
+            let pairs = parse_set_cookies(&headers_all);
+            if !pairs.is_empty() { merge_cookies(pairs, drop_idc); }
+            rest.trim_start().to_string()
+        }
         Err(e) => format!("{{\"error\":\"curl gagal: {e}\"}}"),
     }
 }
@@ -161,49 +274,121 @@ fn json_str(json: &str, key: &str) -> Option<String> {
 }
 
 // ---------- QR login ----------
-struct QrInfo { token: String, index_url: String }
+struct QrInfo { token: String, index_url: String, client_secret: String }
+
+fn gen_client_secret() -> String {
+    let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let mut x = (t as u64) ^ ((std::process::id() as u64) << 32) ^ 0x2545f4914f6cdd1d;
+    (0..8).map(|_| {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        alphabet[(x % 36) as usize] as char
+    }).collect()
+}
+
+fn inject_client_secret(index_url: &str, secret: &str) -> String {
+    // Persis bridge: client_secret disuntik ke next_url di dalam qrcode_index_url.
+    let Some(i) = index_url.find("next_url=") else { return index_url.to_string() };
+    let (head, tail) = index_url.split_at(i + "next_url=".len());
+    let (next_enc, rest) = match tail.find('&') {
+        Some(j) => (&tail[..j], &tail[j..]),
+        None => (tail, ""),
+    };
+    let decoded = percent_decode(next_enc);
+    let sep = if decoded.contains('?') { "&" } else { "?" };
+    let new_next = format!("{decoded}{sep}client_secret={secret}");
+    format!("{head}{}{rest}", url_encode(&new_next))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v); i += 3; continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 fn fetch_qr(log: &dyn Fn(String)) -> Option<QrInfo> {
     let next = url_encode("https://www.tiktok.com");
+    let secret = gen_client_secret();
     let endpoints = [
         format!("https://api16-normal-c-alisg.tiktokv.com/passport/web/get_qrcode/?next={next}&service={next}"),
         format!("https://api.tiktokv.com/passport/web/get_qrcode/?next={next}&service={next}"),
         format!("https://www.tiktok.com/passport/web/get_qrcode/?next={next}"),
     ];
     for ep in &endpoints {
-        let resp = curl_req(ep, None);
+        // drop_idc=true: buang store-idc pra-login (aturan bridge).
+        let resp = curl_req_opts(ep, None, true);
         if let (Some(token), Some(index_url)) = (json_str(&resp, "token"), json_str(&resp, "qrcode_index_url")) {
             log(format!("QR didapat dari {}", ep.split('/').nth(2).unwrap_or("")));
-            return Some(QrInfo { token, index_url });
+            return Some(QrInfo { token, index_url: inject_client_secret(&index_url, &secret), client_secret: secret });
         }
-        log(format!("Endpoint gagal: {}", &resp[..resp.len().min(220)]));
+        log(format!("Endpoint gagal: {}", summary(&resp)));
     }
     None
 }
 
-fn poll_qr(token: &str, log: &dyn Fn(String)) -> bool {
+fn summary(resp: &str) -> String {
+    let code = json_str(resp, "status_code")
+        .or_else(|| json_str(resp, "error_code")).unwrap_or_else(|| "?".into());
+    let msg = json_str(resp, "prompts")
+        .or_else(|| json_str(resp, "message"))
+        .or_else(|| json_str(resp, "description")).unwrap_or_default();
+    format!("status_code={code} message={msg}")
+}
+
+fn poll_qr(qr: &QrInfo, log: &dyn Fn(String)) -> bool {
     let next = url_encode("https://www.tiktok.com");
+    // Semua domain assurance bridge, web + mobile.
     let domains = ["api16-normal-c-alisg.tiktokv.com", "api16-normal-useast5.tiktokv.us",
                    "api16-normal-no1a.tiktokv.eu", "api.tiktokv.com", "www.tiktok.com"];
     for i in 0..60 {
         std::thread::sleep(std::time::Duration::from_secs(3));
         let mut best = String::new();
+        let mut redirect = String::new();
         for d in domains {
             for path in [
-                format!("https://{d}/passport/web/check_qrconnect/?token={}&next={next}&service={next}&multi_login=1", url_encode(token)),
-                format!("https://{d}/passport/mobile/check_qrconnect/?token={}&service={next}&multi_login=1", url_encode(token)),
+                format!("https://{d}/passport/web/check_qrconnect/?token={}&next={next}&service={next}&multi_login=1", url_encode(&qr.token)),
+                format!("https://{d}/passport/mobile/check_qrconnect/?token={}&service={next}&multi_login=1", url_encode(&qr.token)),
             ] {
                 let resp = curl_req(&path, None);
                 let st = json_str(&resp, "status").unwrap_or_default();
                 let rank = |s: &str| match s { "confirmed" => 5, "scanned" => 4, "expired" | "refuse" | "error" => 3, "new" => 2, _ => 0 };
-                if rank(&st) > rank(&best) { best = st.clone(); }
+                // Winner utamakan client_secret cocok (bridge exactSecretMatch).
+                let secret_ok = json_str(&resp, "client_secret").as_deref() == Some(qr.client_secret.as_str());
+                if rank(&st) > rank(&best) || (secret_ok && rank(&st) >= 4) {
+                    if rank(&st) >= rank(&best) { best = st.clone(); }
+                    if let Some(r) = json_str(&resp, "redirect_url") {
+                        if r.starts_with("http") { redirect = r; }
+                    }
+                }
                 if st == "confirmed" || st == "scanned" { break; }
             }
             if best == "confirmed" { break; }
         }
         log(format!("[{i}] status QR: {}", if best.is_empty() { "?" } else { &best }));
         match best.as_str() {
-            "confirmed" => { log("Login terkonfirmasi. Sesi tersimpan lokal, jangan dibagikan.".into()); return true; }
+            "confirmed" => {
+                // Ikuti redirect_url untuk cookie sesi web tambahan (bridge).
+                if !redirect.is_empty() { let _ = curl_req(&redirect, None); }
+                // Sinkron ulang + sintesis sessionid/uid_tt.
+                merge_cookies(Vec::new(), false);
+                let names = session_cookie_names();
+                log(format!("Login terkonfirmasi. Cookie sesi: {}", names.join(", ")));
+                if !names.iter().any(|n| n == "sessionid" || n == "sessionid_ss" || n == "sid_tt") {
+                    log("PERINGATAN: cookie sessionid belum ada, coba Login QR lagi.".into());
+                }
+                return true;
+            }
             "expired" | "refuse" | "error" => { log(format!("QR {best}. Klik Login QR lagi.")); return false; }
             _ => {}
         }
@@ -213,37 +398,78 @@ fn poll_qr(token: &str, log: &dyn Fn(String)) -> bool {
 }
 
 fn whoami(log: &dyn Fn(String)) {
-    let resp = curl_req("https://www.tiktok.com/passport/web/account/info/", None);
-    let name = json_str(&resp, "screen_name")
-        .or_else(|| json_str(&resp, "nickname"))
-        .or_else(|| json_str(&resp, "username"));
-    match name {
-        Some(n) => log(format!("Akun login: {n}")),
-        None => log(format!("account/info: {}", &resp[..resp.len().min(500)])),
+    merge_cookies(Vec::new(), false);
+    for host in ["www.tiktok.com", "api16-normal-c-alisg.tiktokv.com", "api.tiktokv.com"] {
+        let resp = curl_req(&format!("https://{host}/passport/web/account/info/"), None);
+        let name = json_str(&resp, "screen_name")
+            .or_else(|| json_str(&resp, "nickname"))
+            .or_else(|| json_str(&resp, "username"));
+        if let Some(n) = name {
+            log(format!("Akun login: {n} (via {host})"));
+            return;
+        }
+        log(format!("account/info {host}: {}", summary(&resp)));
     }
+    log(format!("Cookie sesi ada: {}", session_cookie_names().join(", ")));
 }
 
 // ---------- room / live ----------
+// Cari semua string rtmp:// atau rtmpq:// di JSON bersarang mana pun
+// (data.stream_url.push_urls[], rtmp_push_url, dll).
+fn find_push_candidates(json: &str) -> Vec<String> {
+    let clean = json.replace("\\/", "/");
+    let mut out: Vec<String> = Vec::new();
+    for scheme in ["rtmp://", "rtmpq://", "rtmps://"] {
+        let mut from = 0;
+        while let Some(i) = clean[from..].find(scheme) {
+            let start = from + i;
+            let url: String = clean[start..].chars()
+                .take_while(|c| !matches!(c, '"' | ' ' | '\\' | '<' | '>'))
+                .collect();
+            if url.len() > scheme.len() + 4 && !out.contains(&url) { out.push(url); }
+            from = start + scheme.len();
+        }
+    }
+    out
+}
+
 fn create_room(title: &str, log: &dyn Fn(String)) -> Option<(String, String, String)> {
+    merge_cookies(Vec::new(), false);
     for host in ["https://webcast.tiktokv.com", "https://webcast16-normal-c-alisg.tiktokv.com"] {
         let ci = curl_req(&format!("{host}/webcast/room/create_info/"), None);
-        log(format!("create_info: {}", &ci[..ci.len().min(300)]));
-        let cover = json_str(&ci, "uri").unwrap_or_default();
+        log(format!("create_info {host}: {}", summary(&ci)));
+        // cover.uri bersarang: cari "cover" dulu baru "uri" setelahnya.
+        let cover = ci.find("\"cover\"")
+            .and_then(|i| json_str(&ci[i..], "uri"))
+            .unwrap_or_default();
         let form = format!(
             "title={}&live_studio=1&gen_replay=true&chat_auth=1&gift_auth=1&age_restricted=0&cover_uri={}&close_room_when_close_stream=false&hashtag_id=&game_tag_id=&screenshot_cover_status=1&multi_stream_scene=0&chat_l2=2&star_comment_switch=true&multi_stream_source=1&open_commercial_content_toggle=false&commercial_content_promote_myself=false&commercial_content_promote_third_party=false&rtc_net_enabled=false&visible_scope_type=0",
             url_encode(title), url_encode(&cover));
         let resp = curl_req(&format!("{host}/webcast/room/create/"), Some(&form));
-        log(format!("create: {}", &resp[..resp.len().min(900)]));
-        let room = json_str(&resp, "room_id").or_else(|| json_str(&resp, "id")).unwrap_or_default();
-        let stream = json_str(&resp, "stream_id").unwrap_or_default();
-        let push = ["push_url", "rtmp_push_url", "push_stream_url"].iter()
-            .find_map(|k| json_str(&resp, k))
-            .or_else(|| {
-                let i = resp.find("rtmp")?;
-                let s: String = resp[i..].chars().take_while(|c| *c != '"' && *c != ' ').collect();
-                Some(s.replace("\\/", "/"))
-            }).unwrap_or_default();
-        if !push.is_empty() { return Some((room, stream, push)); }
+        let code = json_str(&resp, "status_code").unwrap_or_else(|| "?".into());
+        let room = json_str(&resp, "id_str")
+            .or_else(|| json_str(&resp, "room_id"))
+            .unwrap_or_default();
+        let stream = json_str(&resp, "stream_id_str")
+            .or_else(|| json_str(&resp, "stream_id"))
+            .unwrap_or_else(|| room.clone());
+        let candidates = find_push_candidates(&resp);
+        // ffmpeg tidak bisa rtmpq (QUIC): utamakan rtmp:// polos.
+        let push = candidates.iter().find(|u| u.starts_with("rtmp://")).cloned()
+            .or_else(|| candidates.first().cloned()).unwrap_or_default();
+        log(format!("create {host}: status_code={code} room={} stream_url={} push_candidates={}",
+            if room.is_empty() { "-" } else { &room },
+            if resp.contains("\"stream_url\"") { "ada" } else { "tidak ada" },
+            candidates.len()));
+        if code != "0" {
+            log(format!("create ditolak: {}", summary(&resp)));
+        }
+        if !push.is_empty() {
+            if push.starts_with("rtmpq://") {
+                log("PERINGATAN: push_url hanya rtmpq (QUIC), ffmpeg mungkin gagal.".into());
+            }
+            return Some((room, stream, push));
+        }
     }
     None
 }
@@ -282,13 +508,14 @@ fn build_args(cfg: &HashMap<String, String>, rtmp: &str, key: &str) -> Vec<Strin
         a.extend(["-preset".into(), "veryfast".into(), "-async_depth".into(), "1".into()]);
     }
     a.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "96k".into(), "-ar".into(), "44100".into(),
-              "-f".into(), "flv".into(), format!("{}/{}", rtmp.trim_end_matches('/'), key)]);
+              "-f".into(), "flv".into(),
+              if key.is_empty() { rtmp.to_string() } else { format!("{}/{}", rtmp.trim_end_matches('/'), key) }]);
     a
 }
 
 fn spawn_ffmpeg(cfg: &HashMap<String, String>, push: &str, log: &dyn Fn(String)) -> Option<Child> {
-    let (base, key) = push.rsplit_once('/').unwrap_or((push, ""));
-    let args = build_args(cfg, base, key);
+    // push_url dipakai utuh (ada query token), jangan dipecah di '/'.
+    let args = build_args(cfg, push, "");
     let mut cmd = Command::new(find_ffmpeg());
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -375,7 +602,7 @@ impl App {
                         } }
                         let _ = tx.send(Msg::Qr(egui::ColorImage::from_rgba_unmultiplied([size, size], &px)));
                         log("Scan QR di atas pakai aplikasi TikTok.".into());
-                        if poll_qr(&qr.token, &log) { whoami(&log); }
+                        if poll_qr(&qr, &log) { whoami(&log); }
                     }
                     Err(e) => log(format!("QR gagal dibuat: {e}")),
                 }
@@ -501,7 +728,7 @@ fn main() {
         "qr" => {
             if let Some(qr) = fetch_qr(&print) {
                 println!("URL QR: {}", qr.index_url);
-                if poll_qr(&qr.token, &print) { whoami(&print); }
+                if poll_qr(&qr, &print) { whoami(&print); }
             }
         }
         "whoami" => whoami(&print),
@@ -539,4 +766,29 @@ fn main() {
         }
     }
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn push_nested() {
+        let j = r#"{"status_code":0,"data":{"id_str":"123","stream_id_str":"456","stream_url":{"push_urls":["rtmpq://push-quic.tiktokcdn.com/live/s1?token=abc"],"rtmp_push_url":"rtmp://push-rtmp.tiktokcdn.com/live/s1?pri=1","rtmp_push_url_params":"{}"}}}"#;
+        let c = find_push_candidates(j);
+        assert!(c.iter().any(|u| u.starts_with("rtmp://push-rtmp")));
+        assert!(c.iter().any(|u| u.starts_with("rtmpq://")));
+        assert_eq!(json_str(j, "id_str").unwrap(), "123");
+    }
+    #[test]
+    fn set_cookie_parse() {
+        let h = "HTTP/2 200\r\nset-cookie: sessionid_ss=ABC; Domain=.tiktokv.com; Path=/; HttpOnly\r\nSet-Cookie: sid_tt=XYZ; Path=/\r\n";
+        let p = parse_set_cookies(h);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0], ("sessionid_ss".into(), "ABC".into()));
+    }
+    #[test]
+    fn secret_inject() {
+        let u = inject_client_secret("https://www.tiktok.com/passport/qrcode/?next_url=https%3A%2F%2Fwww.tiktok.com%2F", "ABCD1234");
+        assert!(percent_decode(&u).contains("client_secret=ABCD1234"));
+    }
 }

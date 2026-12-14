@@ -67,3 +67,17 @@ Perbaikan QR: request passport sekarang membawa parameter bridge lengkap
 persisten di `kebon-device.txt`). Tanpa itu passport balas
 `error_code 3 Enter the correct parameter`. Teruji: QR + token keluar,
 polling status `new`.
+
+## v0.4.0 — fix sesi QR + push_url
+
+- Cookie sesi dikelola sendiri dan disinkron antar semua domain assurance
+  (tiktok.com, tiktokv.com/.us/.eu, tiktokw) persis bridge; jar curl lama
+  menyimpan per-domain sehingga `account/info` di www.tiktok.com bilang
+  "session expired" padahal baru scan. `sessionid` disintesis dari
+  `sessionid_ss`, `uid_tt` dari `uid_tt_ss`, sesi bagus tidak ditimpa kosong,
+  format jar lama tetap terbaca.
+- `client_secret` disuntik ke QR seperti bridge; polling web+mobile semua
+  domain, winner client_secret cocok, `redirect_url` diikuti.
+- `createRoom` mem-parse `data.stream_url.push_urls[]` / `rtmp_push_url`
+  bersarang (utamakan `rtmp://` untuk ffmpeg, bukan `rtmpq://`), log ringkas
+  `status_code`/`message` saja, push_url dipakai utuh termasuk query token.
