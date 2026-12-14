@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 
 mod browser;
+mod ffmpeg;
 mod update;
 
 fn exe_dir() -> PathBuf {
@@ -43,9 +44,8 @@ fn load_config() -> HashMap<String, String> {
 fn get(cfg: &HashMap<String, String>, key: &str, default: &str) -> String {
     cfg.get(key).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| default.to_string())
 }
-fn find_ffmpeg() -> String {
-    let local = exe_dir().join("ffmpeg.exe");
-    if local.exists() { local.to_string_lossy().into_owned() } else { "ffmpeg".to_string() }
+fn find_ffmpeg(cfg: &HashMap<String, String>) -> Result<ffmpeg::Found, String> {
+    ffmpeg::resolve(&get(cfg, "ffmpeg_path", ""))
 }
 
 // ---------- parameter umum bridge ----------
@@ -800,8 +800,8 @@ fn classify_ffmpeg(lines: &[String]) -> String {
         "server TikTok menolak publish RTMP (URL/token kandidat ini ditolak), coba kandidat berikutnya".into()
     } else if j.contains("connection refused") || j.contains("connection reset") || j.contains("failed to connect") || j.contains("403") || j.contains("404") {
         "RTMP ditolak/putus dari server TikTok".into()
-    } else if j.contains("no such file") || j.contains("not found") {
-        "file/program tidak ketemu (cek ffmpeg.exe di sebelah exe ini)".into()
+    } else if j.contains("no such file or directory") {
+        "input/file source tidak ketemu (cek path gambar/device/window source)".into()
     } else if let Some(l) = lines.iter().rev().find(|l| {
         let x=l.to_lowercase(); x.contains("error") || x.contains("failed") || x.contains("invalid")
     }) {
@@ -814,14 +814,19 @@ fn classify_ffmpeg(lines: &[String]) -> String {
 fn run_ffmpeg_once(cfg: &HashMap<String,String>, scene: &Scene, push: &str, log: &dyn Fn(String),
                    live_pid: &Arc<Mutex<Option<u32>>>) -> (bool, u64, Vec<String>) {
     let args = build_args_scene(cfg, scene, push, false);
-    let mut cmd = Command::new(find_ffmpeg());
+    let ff = match find_ffmpeg(cfg) {
+        Ok(f) => f,
+        Err(e) => { log(e.clone()); return (false, 0, vec![e]); }
+    };
+    log(format!("ffmpeg dipakai: {}", ff.describe()));
+    let mut cmd = Command::new(&ff.path);
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            log(format!("ffmpeg.exe tidak ketemu ({e}). Taruh ffmpeg.exe di sebelah exe ini, lalu Go Live lagi."));
+            log(format!("ffmpeg gagal dijalankan dari {}: {e}", ff.path.display()));
             return (false, 0, vec![format!("spawn gagal: {e}")]);
         }
     };
@@ -911,7 +916,9 @@ fn enumerate_monitors() -> Vec<String> {
     ps_lines("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { \"$($_.DeviceName) $($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height) primary=$($_.Primary)\" }")
 }
 fn enumerate_dshow() -> (Vec<String>, Vec<String>) {
-    let mut cmd = Command::new(find_ffmpeg());
+    let cfg = load_config();
+    let Ok(ff) = find_ffmpeg(&cfg) else { return (Vec::new(), Vec::new()) };
+    let mut cmd = Command::new(&ff.path);
     cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
@@ -1014,6 +1021,7 @@ enum Msg {
     PreviewError(String),
     Devices { windows: Vec<String>, monitors: Vec<String>, audio: Vec<String>, video: Vec<String> },
     UpdateChecked(Result<Option<update::UpdateInfo>, String>),
+    FfmpegStatus(Result<ffmpeg::Found, String>),
 }
 
 // Palet netral studio: abu gelap berlapis, border tegas, aksen pink hanya
@@ -1042,6 +1050,7 @@ struct App {
     // x,y,w,h awal)
     drag: Option<(usize, u8, egui::Vec2, i32, i32, i32, i32)>,
     update_info: Option<update::UpdateInfo>, update_checking: bool,
+    ffmpeg_status: String, ffmpeg_ok: bool, ffmpeg_checking: bool,
 }
 
 impl App {
@@ -1070,8 +1079,10 @@ impl App {
             scenes, active_scene, sel_source: 0,
             video_devices: Vec::new(), preview_busy: Arc::new(AtomicBool::new(false)),
             last_preview: std::time::Instant::now() - std::time::Duration::from_secs(10),
-            devices_loading: false, show_log: true, drag: None, update_info: None, update_checking: false };
+            devices_loading: false, show_log: true, drag: None, update_info: None, update_checking: false,
+            ffmpeg_status: "Mencari ffmpeg...".into(), ffmpeg_ok: false, ffmpeg_checking: false };
         app.refresh_devices();
+        app.check_ffmpeg(false);
         update::cleanup_old();
         app.check_update();
         app
@@ -1082,6 +1093,27 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::UpdateChecked(update::check_update()));
+        });
+    }
+    fn check_ffmpeg(&mut self, force: bool) {
+        if self.ffmpeg_checking { return; }
+        self.ffmpeg_checking = true;
+        self.ffmpeg_status = "Mencari ffmpeg...".into();
+        let manual = get(&self.cfg, "ffmpeg_path", "");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if force { ffmpeg::clear_cache(); }
+            let _ = tx.send(Msg::FfmpegStatus(ffmpeg::resolve(&manual)));
+        });
+    }
+    fn download_ffmpeg(&mut self) {
+        if self.ffmpeg_checking { return; }
+        self.ffmpeg_checking = true;
+        self.ffmpeg_status = "Mengunduh ffmpeg...".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let log = Self::logger(tx.clone());
+            let _ = tx.send(Msg::FfmpegStatus(ffmpeg::download_beside_exe(&log)));
         });
     }
     fn do_update(&mut self) {
@@ -1260,8 +1292,16 @@ impl App {
                 busy.store(false, Ordering::SeqCst);
                 return;
             }
+            let ff = match find_ffmpeg(&cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(Msg::PreviewError(e));
+                    busy.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
             let a = build_args_scene(&cfg, &scene, "", true);
-            let mut cmd = Command::new(find_ffmpeg());
+            let mut cmd = Command::new(&ff.path);
             cmd.args(&a).stdin(Stdio::null()).stderr(Stdio::piped());
             #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
             match cmd.output() {
@@ -1272,11 +1312,16 @@ impl App {
                 Ok(out) => {
                     let err = String::from_utf8_lossy(&out.stderr).to_string();
                     let lines: Vec<String> = err.lines().map(|l| l.to_string()).collect();
-                    let _ = tx.send(Msg::PreviewError(classify_ffmpeg(&lines)));
+                    let tail: Vec<String> = lines.iter().rev().take(3).cloned().collect::<Vec<_>>()
+                        .into_iter().rev().collect();
+                    let _ = tx.send(Msg::PreviewError(format!(
+                        "{}\nffmpeg: {}\nExit: {}\nError persis: {}",
+                        classify_ffmpeg(&lines), ff.path.display(), out.status,
+                        if tail.is_empty() { "(stderr kosong)".into() } else { tail.join(" | ") })));
                 }
                 Err(e) => {
                     let _ = tx.send(Msg::PreviewError(format!(
-                        "ffmpeg.exe tidak ketemu ({e}). Taruh ffmpeg.exe di sebelah exe ini.")));
+                        "ffmpeg gagal dijalankan dari {}: {e}", ff.path.display())));
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -1343,6 +1388,23 @@ impl eframe::App for App {
                     }
                     Ok(None) => self.log.push(format!("Sudah versi terbaru ({}).", update::current_version())),
                     Err(e) => self.log.push(format!("Cek update gagal: {e}")),
+                }
+            }
+            Msg::FfmpegStatus(res) => {
+                self.ffmpeg_checking = false;
+                match res {
+                    Ok(f) => {
+                        self.ffmpeg_ok = true;
+                        self.ffmpeg_status = f.describe();
+                        self.log.push(format!("ffmpeg ketemu: {}", f.describe()));
+                        self.preview_error.clear();
+                        self.last_preview = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                    }
+                    Err(e) => {
+                        self.ffmpeg_ok = false;
+                        self.ffmpeg_status = e.clone();
+                        self.log.push(e);
+                    }
                 }
             }
             Msg::Devices { windows, monitors, audio, video } => {
@@ -1751,6 +1813,30 @@ impl eframe::App for App {
                 });
             }
 
+            section(ui, "FFMPEG");
+            ui.label(egui::RichText::new(&self.ffmpeg_status)
+                .size(12.0).color(if self.ffmpeg_ok { GREEN } else { PINK }));
+            ui.label(egui::RichText::new("Path manual (file ffmpeg.exe atau foldernya, kosong = cari otomatis):")
+                .color(MUTED).size(13.0));
+            let mut ffv = get(&self.cfg, "ffmpeg_path", "");
+            if ui.add(egui::TextEdit::singleline(&mut ffv)
+                .hint_text(r"mis. C:\ffmpeg\bin\ffmpeg.exe")
+                .desired_width(ui.available_width())).changed() {
+                self.cfg.insert("ffmpeg_path".into(), ffv);
+            }
+            if big_button(ui, if self.ffmpeg_checking { "Mencari ffmpeg..." } else { "Simpan & Tes ffmpeg" }, PANEL2).clicked() {
+                self.save_cfg();
+                self.check_ffmpeg(true);
+            }
+            if big_button(ui, "Cari Otomatis Lagi", PANEL2).clicked() {
+                self.cfg.insert("ffmpeg_path".into(), String::new());
+                self.save_cfg();
+                self.check_ffmpeg(true);
+            }
+            if !self.ffmpeg_ok && big_button(ui, "Unduh ffmpeg Otomatis", GREEN).clicked() {
+                self.download_ffmpeg();
+            }
+
             section(ui, "PENGATURAN LIVE");
             ui.label(egui::RichText::new("Judul live:").color(MUTED).size(13.0));
             let mut v = get(&self.cfg, "title", "");
@@ -1864,7 +1950,7 @@ impl eframe::App for App {
                     let msg = if !self.preview_on { "Preview mati".to_string() }
                         else if !self.preview_error.is_empty() {
                             format!("Preview belum bisa:\n{}", self.preview_error)
-                        } else { "Memuat preview...\n(butuh ffmpeg.exe di sebelah exe)".to_string() };
+                        } else { "Memuat preview...".to_string() };
                     // Bungkus manual supaya pesan panjang tidak keluar canvas.
                     let max_chars = ((pw / 7.5) as usize).max(18);
                     let mut wrapped = String::new();

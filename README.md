@@ -38,10 +38,14 @@ Telegram **@wolfzix** · TikTok **@schvir**
 ## Cara install
 
 1. Download `tiktok-studio-lite.exe` dari halaman **Releases** repo ini.
-2. Download **ffmpeg.exe** (build Windows, mis. dari gyan.dev — pilih
-   `ffmpeg-release-essentials.zip`, ambil `bin/ffmpeg.exe`).
-3. Taruh `ffmpeg.exe` **di folder yang sama** dengan
-   `tiktok-studio-lite.exe`. Tanpa ffmpeg, preview dan live tidak jalan.
+2. **ffmpeg dicari otomatis** (v1.4.1): sebelah exe, folder induk, PATH,
+   `C:\ffmpeg`, scoop/chocolatey/winget, sampai memindai
+   Downloads/Desktop/Documents — ffmpeg yang sudah ada di folder proyek
+   lain akan ketemu sendiri. Status dan path yang dipakai tampil di panel
+   **FFMPEG** dan log.
+3. Kalau tetap tidak ketemu, isi **path manual** di panel FFMPEG (file
+   `ffmpeg.exe` atau foldernya) lalu klik **Simpan & Tes ffmpeg**, atau
+   klik **Unduh ffmpeg Otomatis** dan aplikasi memasangnya di sebelah exe.
 4. Double-click `tiktok-studio-lite.exe`. Kalau Windows SmartScreen
    muncul, klik **More info → Run anyway** (exe belum ditandatangani).
 
@@ -147,7 +151,7 @@ ini, dan tutup browser berat (Brave/Chrome banyak tab) kalau CPU penuh.
 
 | Gejala | Penyebab & solusi |
 | --- | --- |
-| Preview kosong / "Memuat preview scene…" terus | `ffmpeg.exe` belum di sebelah exe, atau window yang dipilih belum dibuka. |
+| Preview kosong / gagal terus | Lihat panel **FFMPEG** + log: path ffmpeg yang dipakai dan error persisnya tampil di sana. Isi path manual atau klik **Unduh ffmpeg Otomatis**. Window yang dipilih juga harus sedang dibuka. |
 | `jendela dengan judul itu tidak ketemu` | Judul window berubah. Klik **↻ Muat**, pilih window dari dropdown, atau pakai source Seluruh desktop. |
 | `server TikTok menolak publish RTMP` | Kandidat push URL ditolak; aplikasi mencoba kandidat berikutnya otomatis. Kalau semua gagal, login QR ulang lalu GO LIVE lagi. |
 | `encoder QuickSync gagal` | Driver/GPU tidak mendukung; aplikasi fallback libx264. Turunkan resolusi ke 540×960. |
